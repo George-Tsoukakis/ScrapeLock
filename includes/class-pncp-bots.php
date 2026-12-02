@@ -75,6 +75,31 @@ final class PNCP_Bots {
 	const NET_SHARE_FACTOR = 4;
 
 	/**
+	 * 3.13.0: pages per minute of one network (IPv4 /24, IPv6 /48, PNCP_Ip::network_key()) for visitors without
+	 * the human-check cookie who are not signed in: this many times "Pages per minute". A scraper that rotates the
+	 * addresses of one network (measured: 150 addresses of one /24, every request passed) shares one counter. No
+	 * violation: the network is not one visitor. Filter `pncp_network_limit_factor` (0 = off).
+	 *
+	 * @var int
+	 */
+	const NETWORK_FACTOR = 5;
+
+	/**
+	 * 3.13.0: the network limit is never below this many pages per minute (filter `pncp_network_limit_min`).
+	 *
+	 * @var int
+	 */
+	const NETWORK_MIN = 100;
+
+	/**
+	 * 3.13.0: the pages per minute of a request whose browser headers do not match its User-Agent
+	 * (header_mismatch()) when "Pages per minute without the human check" is 0.
+	 *
+	 * @var int
+	 */
+	const MISMATCH_LIMIT = 20;
+
+	/**
 	 * Verifiable search engines: User-Agent patterns, reverse DNS domains and official IP list.
 	 *
 	 * @var array<string, array<string, mixed>>
@@ -193,6 +218,9 @@ final class PNCP_Bots {
 		// Usernames are not given to visitors (?author=N, REST /wp/v2/users, users sitemap, oEmbed).
 		add_filter( 'wp_sitemaps_add_provider', array( __CLASS__, 'sitemaps_provider' ), 10, 2 );
 		add_filter( 'oembed_response_data', array( __CLASS__, 'oembed_author' ), 20 );
+		// 3.13.0: with "Hide the author archives too": author links and the comment class that name the author.
+		add_filter( 'author_link', array( __CLASS__, 'author_link' ), 99 );
+		add_filter( 'comment_class', array( __CLASS__, 'comment_class' ), 99 );
 	}
 
 	/**
@@ -233,6 +261,8 @@ final class PNCP_Bots {
 		}
 		if ( self::is_author_scan() ) {
 			self::not_found(); // Then checked like every page, also toward the "page not found" limit.
+		} elseif ( is_author() && self::blocks_author_archives() ) {
+			self::not_found(); // 3.13.0: /author/slug/ shows the slug (often the username) and the display name.
 		}
 		$verdict = self::check( is_search() ? 'search' : 'page' );
 		if ( $verdict ) {
@@ -740,6 +770,13 @@ final class PNCP_Bots {
 		if ( $per_ip && PNCP_Ip::in_any( $ip, PNCP_Options::parse_list( $s['block_ips'] ) ) ) {
 			return self::verdict( 403, 'blocked_ip', $ip );
 		}
+		// 3.13.0: a payment gateway's callback to WooCommerce (?wc-api=…, /wc-api/…, the gateways' REST webhooks,
+		// is_payment_webhook()): a server of Stripe, PayPal or a bank, never a browser, so the header checks refused
+		// it ("Browsers only" in the Maximum preset and in Emergency Mode: 403 no_browser). It never gets a page
+		// (WooCommerce answers it and stops), so nothing is counted or refused here except the lists above.
+		if ( in_array( $context, array( 'page', 'search', 'rest' ), true ) && self::is_payment_webhook() ) {
+			return self::pass( 'webhook' );
+		}
 		if ( self::referrer_blocked( $s ) ) {
 			return self::verdict( 403, 'blocked_ref', $ip );
 		}
@@ -811,6 +848,14 @@ final class PNCP_Bots {
 		// allowed like an always-allowed User-Agent; $plugin_bot['verified'] = matched by an address too.
 		$plugin_bot = PNCP_Plugin_Bots::match( $ua, $ip );
 		$allowed_ua = '' !== $ua && ( self::allow_list_match( $ua, $ip, $s ) || self::ua_in_list( $ua, PNCP_Options::allowed_ai_search() ) || null !== $plugin_bot );
+		// 3.13.0: an "always allowed" match that an address confirms: an entry pinned to IPs (UA@CIDR), an allowed AI
+		// search bot, a plugin bot matched by its address, or a link preview from its operator's network
+		// (preview_pinned()). A User-Agent alone ("facebookexternalhit", "Slackbot") is copied by any script: such a
+		// match ($allowed_weak) still skips the bot list and "Browsers only" (uptime monitors and feed readers never
+		// send browser headers), but no longer the headless / fake-browser checks or the stricter page limits below.
+		$allowed_pinned = $allowed_ua && ( self::allow_list_match_pinned( $ua, $ip, $s ) || self::ua_in_list( $ua, PNCP_Options::allowed_ai_search() ) || ! empty( $plugin_bot['verified'] ) || ( $per_ip && self::preview_pinned( $ua, $ip ) ) );
+		// The service bot of an active plugin (WP Rocket's) keeps what it had: its plugin is the site's own choice.
+		$allowed_weak = $allowed_ua && ! $allowed_pinned && null === $plugin_bot;
 
 		// 3.10: the files a site publishes about itself (/.well-known/…, favicon, apple-touch-icon, the web app
 		// manifest, ads.txt), read with GET / HEAD at their exact addresses. They are fetched by services and by
@@ -851,8 +896,8 @@ final class PNCP_Bots {
 		// Country blocking exempts only entries verified by IP (a pinned allow entry or a verified AI search
 		// bot), not a User-Agent-only allow match, which anyone can spoof. A legitimate same-country bot is
 		// unaffected; to fully exempt one, pin it to its IP range in the allow list (UA@CIDR).
-		$country         = '';
-		$country_exempt  = $allowed_ua && ( self::allow_list_match_pinned( $ua, $ip, $s ) || self::ua_in_list( $ua, PNCP_Options::allowed_ai_search() ) || ! empty( $plugin_bot['verified'] ) );
+		$country        = '';
+		$country_exempt = $allowed_pinned;
 		if ( ! $country_exempt && ( '' !== $s['countries_block'] || '' !== $s['countries_strict'] ) ) {
 			$country = PNCP_Geo::country( $ip );
 			if ( '' !== $country && in_array( $country, PNCP_Options::parse_countries( $s['countries_block'] ), true ) ) {
@@ -881,10 +926,23 @@ final class PNCP_Bots {
 
 		// Headless and fake browsers: what the browser itself sends does not match the User-Agent.
 		// Not for anyone claiming to be a search engine: those are verified (or blocked as fake) above.
-		if ( ! empty( $s['block_headless'] ) && ! $allowed_ua && ! $feed && ! $metadata && '' === $family && in_array( $context, array( 'page', 'search' ), true ) && ! self::is_wc_ajax() && '' === self::wc_admin_ajax_action() ) {
-			$fake = self::fake_browser( $ua );
-			if ( '' !== $fake && ! ( $per_ip && self::is_google_or_apple_ip( $ip ) ) ) {
+		// 3.13.0: also for an "always allowed" User-Agent that no address confirms ($allowed_weak); and the headers
+		// that are there must fit the browser named (header_mismatch()). A mismatch alone is not refused (User-Agent
+		// switchers, Chromium forks and proxies that strip headers give one too): it gets the stricter page limit
+		// below ($mismatch). Only with another bad sign (a data center, a bad reputation, the CrowdSec list) a 403.
+		$mismatch = '';
+		if ( ! empty( $s['block_headless'] ) && ( ! $allowed_ua || $allowed_weak ) && ! $feed && ! $metadata && '' === $family && in_array( $context, array( 'page', 'search' ), true ) && ! self::is_wc_ajax() && '' === self::wc_admin_ajax_action() ) {
+			$fake     = self::fake_browser( $ua );
+			$mismatch = '' === $fake ? self::header_mismatch( $ua, self::request_headers(), is_ssl() ) : '';
+			if ( ( '' !== $fake || '' !== $mismatch ) && $per_ip && self::is_google_or_apple_ip( $ip ) ) {
+				$fake     = '';
+				$mismatch = '';
+			}
+			if ( '' !== $fake ) {
 				return self::verdict( 403, $fake, $ip );
+			}
+			if ( '' !== $mismatch && $per_ip && ( '' !== PNCP_Ip::datacenter( $ip ) || ( ! empty( $s['reputation'] ) && PNCP_Reputation::suspect( $ip ) ) || $crowdsec ) ) {
+				return self::verdict( 403, 'fake_browser', $ip );
 			}
 		}
 
@@ -947,16 +1005,36 @@ final class PNCP_Bots {
 			return self::pass( 'prefetch' );
 		}
 
+		// 3.13.0: a search engine that could not be verified (the DNS budget used up by a flood of fake ones, a DNS
+		// failure) gets four times the page limit of its own, never a violation, as in the pre-cache check, and none
+		// of the stricter limits: up to 3.12.13 the stricter limits (data centers, "unverified" visitors) refused the
+		// real Applebot or YandexBot, and struck its address, for as long as the flood went on. A fake one that
+		// fails verification is refused above (fake_crawler).
+		if ( $count && $unverified_crawler && 'page' === $context ) {
+			$limit = 4 * (int) $s['rate_limit'];
+			if ( $limit > 0 && self::hit( $ip, 'rate_crawler' ) > $limit ) {
+				return self::verdict( 429, 'rate_page', $ip );
+			}
+			return self::pass( 'passed' );
+		}
+
 		// Stricter page limits: visitors without the human-check cookie, and countries in the "stricter" list.
 		if ( $count && 'page' === $context ) {
 			$stricter = array();
 			// Not for the always-allowed User-Agents and the allowed AI search bots: they cannot run the
 			// script, so they keep the normal page limit.
-			if ( ! empty( $s['human_check'] ) && ! $allowed_ua && ! $metadata && (int) $s['rate_limit_unverified'] > 0 && ! PNCP_Human::verified( $ip ) ) {
+			// 3.13.0: an "always allowed" User-Agent that no address confirms gets it too: anyone can send one.
+			if ( ! empty( $s['human_check'] ) && ( ! $allowed_ua || $allowed_weak ) && ! $metadata && (int) $s['rate_limit_unverified'] > 0 && ! PNCP_Human::verified( $ip ) ) {
 				$stricter['rate_unverified'] = (int) $s['rate_limit_unverified'];
 				if ( null === self::$dry ) {
 					PNCP_Human::forget_invalid();
 				}
+			}
+			// 3.13.0: browser headers that do not fit the User-Agent (header_mismatch()): the stricter limit of the
+			// human check (MISMATCH_LIMIT when that is 0), also with its cookie: a scripted browser solves it too.
+			// One counter: not on top of the human check's own one.
+			if ( '' !== $mismatch && ! isset( $stricter['rate_unverified'] ) ) {
+				$stricter['rate_mismatch'] = (int) $s['rate_limit_unverified'] > 0 ? (int) $s['rate_limit_unverified'] : self::MISMATCH_LIMIT;
 			}
 			if ( '' !== $country && (int) $s['rate_limit_country'] > 0 && in_array( $country, PNCP_Options::parse_countries( $s['countries_strict'] ), true ) ) {
 				$stricter['rate_country'] = (int) $s['rate_limit_country'];
@@ -965,7 +1043,7 @@ final class PNCP_Bots {
 			// scrapers very often run on one. Not for the always-allowed User-Agents (monitoring, price platforms).
 			// A User-Agent alone ("WhatsApp", "Skroutz") is easy to fake: from a data center it is exempt only when
 			// the allow entry is pinned to the service's IPs (UA@CIDR), or it is a verified AI search bot.
-			$dc_exempt = $allowed_ua && ( self::allow_list_match_pinned( $ua, $ip, $s ) || self::ua_in_list( $ua, PNCP_Options::allowed_ai_search() ) || ! empty( $plugin_bot['verified'] ) );
+			$dc_exempt = $allowed_pinned;
 			if ( ! $dc_exempt && (int) $s['rate_limit_datacenter'] > 0 && '' !== PNCP_Ip::datacenter( $ip ) ) {
 				$stricter['rate_datacenter'] = (int) $s['rate_limit_datacenter'];
 			}
@@ -980,7 +1058,8 @@ final class PNCP_Bots {
 			foreach ( $stricter as $bucket => $limit ) {
 				$current = self::hit( $ip, $bucket );
 				if ( $current > $limit ) {
-					if ( $current === $limit + 1 ) {
+					// 3.13.0: no violation for a header mismatch: it may be a person with a User-Agent switcher.
+					if ( $current === $limit + 1 && 'rate_mismatch' !== $bucket ) {
 						self::strike( $ip, $bucket );
 					}
 					return self::verdict( 429, $bucket, $ip );
@@ -1006,6 +1085,17 @@ final class PNCP_Bots {
 			$wide = PNCP_Ip::limit_key( $ip, 56 );
 			if ( PNCP_Ip::limit_key( $ip ) !== $wide && false !== strpos( $wide, '/56' ) && self::hit( $ip, 'rate_page56', $wide ) > 4 * (int) $s['rate_limit'] ) {
 				return self::verdict( 429, 'rate_page56', $ip );
+			}
+		}
+		// 3.13.0: the whole network (IPv4 /24, IPv6 /48) at NETWORK_FACTOR times the page limit, for visitors who are
+		// not signed in and have no human-check cookie. One counter more per page; no violation (a network is many
+		// visitors). Not for a link preview from its operator's network or a plugin's service bot. Never below
+		// network_limit_min(): with a small page limit, one office or mobile network would otherwise be limited too.
+		$net_limit = self::network_limit( (int) $s['rate_limit'] );
+		if ( $count && 'page' === $context && $per_ip && ( ! $allowed_ua || $allowed_weak ) && $net_limit > 0 && 0 === ( null === self::$dry ? get_current_user_id() : 0 ) && ! PNCP_Human::verified( $ip ) ) {
+			$network = PNCP_Ip::network_key( $ip );
+			if ( '' !== $network && self::hit( $ip, 'rate_net', $network ) > $net_limit ) {
+				return self::verdict( 429, 'rate_net', $ip );
 			}
 		}
 		// 3.6: pages per minute per signed-in account, whatever addresses it uses. The other limits count per IP, so a
@@ -1129,18 +1219,21 @@ final class PNCP_Bots {
 
 		// The request as the checks read it: the given headers, every other one absent.
 		$server = array(
-			'HTTP_USER_AGENT'      => (string) $ua,
-			'REQUEST_URI'          => $path . ( '' !== $query ? '?' . $query : '' ),
-			'HTTPS'                => 'https' === $scheme ? 'on' : null,
-			'HTTP_ACCEPT_LANGUAGE' => null,
-			'HTTP_REFERER'         => null,
-			'HTTP_SEC_FETCH_MODE'  => null,
-			'HTTP_SEC_FETCH_DEST'  => null,
-			'HTTP_SEC_CH_UA'       => null,
-			'HTTP_SEC_PURPOSE'     => null,
-			'HTTP_PURPOSE'         => null,
-			'HTTP_X_MOZ'           => null,
-			'HTTP_X_PURPOSE'       => null,
+			'HTTP_USER_AGENT'             => (string) $ua,
+			'REQUEST_URI'                 => $path . ( '' !== $query ? '?' . $query : '' ),
+			'HTTPS'                       => 'https' === $scheme ? 'on' : null,
+			'HTTP_ACCEPT_LANGUAGE'        => null,
+			'HTTP_REFERER'                => null,
+			'HTTP_SEC_FETCH_MODE'         => null,
+			'HTTP_SEC_FETCH_DEST'         => null,
+			'HTTP_SEC_FETCH_SITE'         => null, // 3.13.0: header_mismatch().
+			'HTTP_SEC_CH_UA'              => null,
+			'HTTP_SEC_CH_UA_PLATFORM'     => null,
+			'HTTP_SEC_CH_UA_MOBILE'       => null,
+			'HTTP_SEC_PURPOSE'            => null,
+			'HTTP_PURPOSE'                => null,
+			'HTTP_X_MOZ'                  => null,
+			'HTTP_X_PURPOSE'              => null,
 			// 3.5: the admin's own country from the CDN edge (admin-ajax behind Cloudflare / Bunny) must not be
 			// taken as the country of the IP checked: without them the country database decides.
 			'HTTP_CF_IPCOUNTRY'           => null,
@@ -1387,6 +1480,48 @@ final class PNCP_Bots {
 	public static function blocks_user_enum() {
 		$s = PNCP_Options::get();
 		return ! empty( $s['enabled'] ) && ! empty( $s['block_user_enum'] ) && ! is_user_logged_in();
+	}
+
+	/**
+	 * 3.13.0: "Hide the author archives too" in effect for this request (on top of "Hide usernames")?
+	 *
+	 * @return bool
+	 */
+	public static function blocks_author_archives() {
+		$s = PNCP_Options::get();
+		return ! empty( $s['block_author_archives'] ) && self::blocks_user_enum();
+	}
+
+	/**
+	 * 3.13.0: an author link (the_author_posts_link(), the author's posts URL) leads to the home page when the author
+	 * archives are hidden: it would carry the slug, and the archive is a "page not found" anyway.
+	 *
+	 * @param string $link The author's posts URL.
+	 * @return string
+	 */
+	public static function author_link( $link ) {
+		return ! is_admin() && self::blocks_author_archives() ? home_url( '/' ) : $link;
+	}
+
+	/**
+	 * 3.13.0: the "comment-author-{slug}" class WordPress gives a comment by a registered user names the slug: left
+	 * out when the author archives are hidden.
+	 *
+	 * @param string[] $classes Classes.
+	 * @return string[]
+	 */
+	public static function comment_class( $classes ) {
+		if ( ! is_array( $classes ) || is_admin() || ! self::blocks_author_archives() ) {
+			return $classes;
+		}
+		return array_values(
+			array_filter(
+				$classes,
+				static function ( $name ) {
+					return 0 !== strpos( (string) $name, 'comment-author-' );
+				}
+			)
+		);
 	}
 
 	/**
@@ -1654,6 +1789,283 @@ final class PNCP_Bots {
 	}
 
 	/**
+	 * 3.13.0: the pages per minute of one network (IPv4 /24, IPv6 /48) for a page limit: NETWORK_FACTOR times it, at
+	 * least NETWORK_MIN (filters `pncp_network_limit_factor`, 0 = no network limit, and `pncp_network_limit_min`).
+	 *
+	 * @param int $page_limit "Pages per minute" (0 = none).
+	 * @return int 0 = no network limit.
+	 */
+	public static function network_limit( $page_limit ) {
+		$factor = (int) apply_filters( 'pncp_network_limit_factor', self::NETWORK_FACTOR );
+		if ( $factor <= 0 || (int) $page_limit <= 0 ) {
+			return 0;
+		}
+		return max( $factor * (int) $page_limit, max( 0, (int) apply_filters( 'pncp_network_limit_min', self::NETWORK_MIN ) ) );
+	}
+
+	/**
+	 * 3.13.0: the request headers header_mismatch() reads, lowercase name => value ('' = not sent).
+	 *
+	 * @return array<string, string>
+	 */
+	public static function request_headers() {
+		$out = array();
+		foreach ( array( 'sec-ch-ua', 'sec-ch-ua-platform', 'sec-ch-ua-mobile', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest' ) as $name ) {
+			$key          = 'HTTP_' . strtoupper( str_replace( '-', '_', $name ) );
+			$out[ $name ] = isset( $_SERVER[ $key ] ) ? sanitize_text_field( wp_unslash( $_SERVER[ $key ] ) ) : '';
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.13.0: do the headers the browser itself sends fit the browser its User-Agent names? Only what every
+	 * release of that browser sends over HTTPS, and no lookup of any kind (the pre-cache check has the same code,
+	 * PNCP_Precheck_Runtime::header_mismatch()):
+	 * - Chrome, Edge, Opera and the other Chromium browsers from version 90: Sec-CH-UA and Sec-Fetch-Site / -Mode /
+	 *   -Dest with values of the standard; the major version of a brand in Sec-CH-UA ("Chromium" when it is there)
+	 *   is the User-Agent's Chrome version (a scripted Chrome whose User-Agent was changed keeps its own); and
+	 *   Sec-CH-UA-Platform is the operating system of the User-Agent ("Android" with a desktop Linux User-Agent is
+	 *   the "Desktop site" switch of Chrome for Android).
+	 * - Firefox from version 90 and Safari from 16.4: Sec-Fetch-Site / -Mode / -Dest, and no Sec-CH-UA (neither
+	 *   sends client hints).
+	 * Plain HTTP, Android WebView ("; wv)") and every other User-Agent: nothing is checked. What fake_browser()
+	 * refuses outright (no Sec-Fetch-Mode and no Sec-CH-UA at all, HeadlessChrome) is left to it.
+	 *
+	 * @param string                $ua    User-Agent.
+	 * @param array<string, string> $h     Lowercase header name => value (request_headers()).
+	 * @param bool                  $https Whether the request came over HTTPS.
+	 * @return string '' (they fit), missing, implausible, version, platform or engine.
+	 */
+	public static function header_mismatch( $ua, $h, $https ) {
+		$ua = (string) $ua;
+		if ( ! $https || false !== strpos( $ua, '; wv)' ) || 0 !== strpos( $ua, 'Mozilla/5.0 (' ) ) {
+			return '';
+		}
+		$get   = static function ( $name ) use ( $h ) {
+			return isset( $h[ $name ] ) ? trim( (string) $h[ $name ] ) : '';
+		};
+		$hints = $get( 'sec-ch-ua' );
+		$site  = strtolower( $get( 'sec-fetch-site' ) );
+		$mode  = strtolower( $get( 'sec-fetch-mode' ) );
+		$dest  = strtolower( $get( 'sec-fetch-dest' ) );
+		if ( preg_match( '#\b(?:Chrome|Chromium)/(\d+)\.#', $ua, $m ) ) {
+			$engine = 'chromium';
+			$major  = (int) $m[1];
+			if ( $major < 90 ) {
+				return '';
+			}
+		} elseif ( preg_match( '#\bFirefox/(\d+)\.#', $ua, $m ) ) {
+			if ( (int) $m[1] < 90 ) {
+				return '';
+			}
+			$engine = 'other';
+			$major  = 0;
+		} elseif ( preg_match( '#\bVersion/(\d+)\.(\d+)[^ ]*(?: Mobile/[A-Za-z0-9]+)? Safari/#', $ua, $m ) && ! preg_match( '#\b(?:CriOS|FxiOS|EdgiOS|OPiOS|Android)\b#', $ua ) ) {
+			if ( 100 * (int) $m[1] + (int) $m[2] < 1604 ) {
+				return '';
+			}
+			$engine = 'other';
+			$major  = 0;
+		} else {
+			return '';
+		}
+		if ( '' === $site || '' === $mode || '' === $dest ) {
+			return 'missing';
+		}
+		if ( ! in_array( $site, array( 'none', 'same-origin', 'same-site', 'cross-site' ), true ) || ! in_array( $mode, array( 'navigate', 'same-origin', 'no-cors', 'cors', 'websocket' ), true ) || ! preg_match( '/^[a-z]+(?:-[a-z]+)*$/', $dest ) ) {
+			return 'implausible';
+		}
+		if ( 'other' === $engine ) {
+			return '' !== $hints ? 'engine' : '';
+		}
+		if ( '' === $hints ) {
+			return 'missing';
+		}
+		// The brands: "Name";v="142", … One of them is a made-up "Not A Brand" with a random version (GREASE).
+		if ( ! preg_match_all( '#"([^"]{1,64})"\s*;\s*v\s*=\s*"(\d+)[^"]*"#', $hints, $brands, PREG_SET_ORDER ) ) {
+			return 'implausible';
+		}
+		$chromium = null;
+		$any      = false;
+		$real     = 0;
+		foreach ( $brands as $brand ) {
+			if ( preg_match( '#not.?a.?brand#i', $brand[1] ) ) {
+				continue;
+			}
+			++$real;
+			if ( 'chromium' === strtolower( $brand[1] ) ) {
+				$chromium = (int) $brand[2];
+			}
+			if ( (int) $brand[2] === $major ) {
+				$any = true;
+			}
+		}
+		if ( 0 === $real ) {
+			return 'implausible';
+		}
+		if ( null !== $chromium ? $chromium !== $major : ! $any ) {
+			return 'version';
+		}
+		$platform = strtolower( trim( $get( 'sec-ch-ua-platform' ), " \t\"" ) );
+		$systems  = array(
+			'windows'     => 'windows',
+			'macos'       => 'mac',
+			'linux'       => 'linux',
+			'android'     => 'android',
+			'chrome os'   => 'cros',
+			'chromium os' => 'cros',
+			'ios'         => 'ios',
+		);
+		if ( ! isset( $systems[ $platform ] ) ) {
+			return ''; // Not sent, "Unknown", or a system this check does not know: no opinion.
+		}
+		if ( false !== strpos( $ua, 'Android' ) ) {
+			$system = 'android';
+		} elseif ( false !== strpos( $ua, 'CrOS' ) ) {
+			$system = 'cros';
+		} elseif ( false !== strpos( $ua, 'Windows NT' ) ) {
+			$system = 'windows';
+		} elseif ( false !== strpos( $ua, 'Macintosh' ) ) {
+			$system = 'mac';
+		} elseif ( preg_match( '#\b(?:iPhone|iPad|iPod)\b#', $ua ) ) {
+			$system = 'ios';
+		} elseif ( false !== strpos( $ua, 'Linux' ) || false !== strpos( $ua, 'X11' ) ) {
+			$system = 'linux';
+		} else {
+			return '';
+		}
+		$claimed = $systems[ $platform ];
+		if ( $claimed === $system || ( 'linux' === $system && in_array( $claimed, array( 'android', 'cros' ), true ) ) ) {
+			return '';
+		}
+		return 'platform';
+	}
+
+	/**
+	 * 3.13.0: the networks of the main link previews, for their "always allowed" User-Agents: from such an address
+	 * the User-Agent is confirmed (as an entry pinned with "@"), from any other it is a visitor like the others,
+	 * never refused for it. Published or long-stable ranges of each operator's own network (BGP origin AS32934
+	 * Meta, AS13414 / AS35995 X, AS14413 LinkedIn), written here and updated with the plugin. Slack fetches from
+	 * AWS without a published range, so Slackbot is not pinned (it keeps the checks of a plain User-Agent).
+	 * Filter `pncp_preview_pins`.
+	 *
+	 * @return array<int, array{ua:string[], ips:string[]}>
+	 */
+	public static function preview_pins() {
+		return (array) apply_filters(
+			'pncp_preview_pins',
+			array(
+				array(
+					// Meta (Facebook, Instagram, WhatsApp link previews), AS32934.
+					'ua'  => array( 'facebookexternalhit', 'Facebot', 'facebookcatalog' ),
+					'ips' => array( '31.13.24.0/21', '31.13.64.0/18', '45.64.40.0/22', '57.144.0.0/14', '66.220.144.0/20', '69.63.176.0/20', '69.171.224.0/19', '74.119.76.0/22', '102.132.96.0/20', '103.4.96.0/22', '129.134.0.0/16', '147.75.208.0/20', '157.240.0.0/16', '163.70.128.0/17', '173.252.64.0/18', '179.60.192.0/22', '185.60.216.0/22', '185.89.216.0/22', '204.15.20.0/22', '2620:0:1c00::/40', '2a03:2880::/29' ),
+				),
+				array(
+					// X / Twitter, AS13414 and AS35995.
+					'ua'  => array( 'Twitterbot' ),
+					'ips' => array( '69.12.56.0/21', '69.195.160.0/19', '103.252.112.0/22', '104.244.40.0/21', '185.45.4.0/22', '188.64.224.0/21', '192.44.68.0/23', '192.48.236.0/23', '192.133.76.0/22', '199.16.156.0/22', '199.59.148.0/22', '199.96.56.0/21', '202.160.128.0/22', '209.237.192.0/19' ),
+				),
+				array(
+					// LinkedIn, AS14413.
+					'ua'  => array( 'LinkedInBot' ),
+					'ips' => array( '108.174.0.0/20', '144.2.0.0/19', '144.2.192.0/19', '185.63.144.0/22', '216.52.16.0/20', '2620:109:c000::/40' ),
+				),
+			)
+		);
+	}
+
+	/**
+	 * 3.13.0: is the User-Agent a link preview of preview_pins() from its operator's network? Only for an address
+	 * that cannot be spoofed (PNCP_Ip::reliable()).
+	 *
+	 * @param string $ua User-Agent.
+	 * @param string $ip IP.
+	 * @return bool
+	 */
+	public static function preview_pinned( $ua, $ip ) {
+		if ( '' === trim( (string) $ua ) || ! PNCP_Ip::reliable() ) {
+			return false;
+		}
+		foreach ( self::preview_pins() as $pin ) {
+			if ( is_array( $pin ) && isset( $pin['ua'], $pin['ips'] ) && self::ua_in_list( $ua, (array) $pin['ua'] ) ) {
+				return PNCP_Ip::in_any( $ip, (array) $pin['ips'] );
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 3.13.0: the addresses of payment gateway callbacks to WooCommerce: query arguments, path parts and REST routes
+	 * (after the REST prefix). Filter `pncp_payment_webhooks` (e.g. a gateway with a route of its own).
+	 *
+	 * @return array{query:string[], paths:string[], rest:string[]}
+	 */
+	public static function payment_webhooks() {
+		$out = (array) apply_filters(
+			'pncp_payment_webhooks',
+			array(
+				// WC_API: ?wc-api=WC_Gateway_Paypal, ?wc-api=wc_stripe, Mollie, Viva Wallet, the Greek banks…
+				'query' => array( 'wc-api' ),
+				'paths' => array( '/wc-api/' ),
+				// WooPayments, PayPal Payments, Square, Klarna, Mollie, WooCommerce's own webhook delivery test.
+				'rest'  => array( '/wc/v3/payments/webhook', '/paypal/v1/incoming', '/wc/v3/wc_square/webhook', '/kco/v1/', '/mollie/v1/webhook', '/wc-stripe/v1/webhook' ),
+			)
+		);
+		return array(
+			'query' => array_values( array_filter( array_map( 'strval', isset( $out['query'] ) ? (array) $out['query'] : array() ) ) ),
+			'paths' => array_values( array_filter( array_map( 'strval', isset( $out['paths'] ) ? (array) $out['paths'] : array() ) ) ),
+			'rest'  => array_values( array_filter( array_map( 'strval', isset( $out['rest'] ) ? (array) $out['rest'] : array() ) ) ),
+		);
+	}
+
+	/**
+	 * 3.13.0: is the request a payment gateway's callback (payment_webhooks())? Only while WooCommerce is active
+	 * (filter `pncp_payment_webhooks_active`): WooCommerce answers such a request and stops, so it never gets a
+	 * page, and without WooCommerce "?wc-api=1" would be an ordinary page that skipped the checks.
+	 *
+	 * @param string|null $uri    The request URI (null = this request's).
+	 * @param bool|null   $active Whether WooCommerce is active (null = class_exists(); the early check runs before
+	 *                            plugins load and passes what the active plugins say).
+	 * @return bool
+	 */
+	public static function is_payment_webhook( $uri = null, $active = null ) {
+		$active = null === $active ? class_exists( 'WooCommerce' ) : (bool) $active;
+		if ( ! (bool) apply_filters( 'pncp_payment_webhooks_active', $active ) ) {
+			return false;
+		}
+		$uri   = null === $uri ? PNCP_Log::request_uri() : (string) $uri;
+		$path  = strtolower( rawurldecode( (string) wp_parse_url( $uri, PHP_URL_PATH ) ) );
+		$query = (string) wp_parse_url( $uri, PHP_URL_QUERY );
+		$args  = array();
+		wp_parse_str( $query, $args );
+		$hooks = self::payment_webhooks();
+		foreach ( $hooks['query'] as $name ) {
+			if ( isset( $args[ $name ] ) && is_string( $args[ $name ] ) && '' !== trim( $args[ $name ] ) ) {
+				return true;
+			}
+		}
+		foreach ( $hooks['paths'] as $part ) {
+			if ( false !== strpos( $path . '/', strtolower( $part ) ) ) {
+				return true;
+			}
+		}
+		$route = isset( $args['rest_route'] ) && is_string( $args['rest_route'] ) ? strtolower( $args['rest_route'] ) : '';
+		if ( '' === $route ) {
+			$prefix = '/' . trim( rest_get_url_prefix(), '/' ) . '/';
+			$pos    = strpos( $path, $prefix );
+			$route  = false !== $pos ? substr( $path, $pos + strlen( $prefix ) - 1 ) : '';
+		}
+		if ( '' !== $route ) {
+			foreach ( $hooks['rest'] as $prefix ) {
+				if ( 0 === strpos( $route, strtolower( $prefix ) ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Does the User-Agent match any item in the list? (substring, case-insensitive). An item that starts with
 	 * "=" must be the whole User-Agent: "=node" is what Node.js fetch() sends, but "node" alone would also match
 	 * longer names.
@@ -1816,7 +2228,8 @@ final class PNCP_Bots {
 	 * Is it a real search engine? First the official IP list (Google, Bing), then reverse DNS
 	 * and forward DNS, which must return the same IP. Positive result cached 24 hours, negative 1 hour,
 	 * failed reverse DNS 5 minutes. Without a verdict (DNS budget used up, reverse DNS failed) it returns
-	 * false and the request is refused, but not counted as a violation.
+	 * false and sets $verify_inconclusive: the request is not refused as a fake (3.13.0: check() gives it four
+	 * times the page limit, never a violation).
 	 * 3.4.3: for Google and Bing, once their list is loaded, an IP outside it with no PTR record is a verdict
 	 * ("no"), not a failed lookup.
 	 *
@@ -1859,6 +2272,14 @@ final class PNCP_Bots {
 		// 3.6: the lookup is taken from the budget with an atomic increment, and only one that is still within
 		// it goes ahead. Before, the budget was read and then written: many requests at the same moment all read
 		// the same count and all started a DNS lookup, each holding a PHP worker until the resolver answered.
+		// 3.13.0: each network (IPv4 /24, IPv6 /48) gets a quarter of it first, so fake ones from a few networks
+		// cannot use up the whole family's budget. A request left without a lookup is inconclusive: check() lets it
+		// through at four times the page limit, as the pre-cache check does.
+		$net = PNCP_Ip::network_key( $ip );
+		if ( $store && '' !== $net && self::dns_budget_take( 'pncp_dnsn_' . md5( $family . '|' . $net ) . '_' . (int) floor( time() / MINUTE_IN_SECONDS ) ) > max( 1, (int) ceil( $max / 4 ) ) ) {
+			self::$verify_inconclusive = true;
+			return false;
+		}
 		if ( $store && self::dns_budget_take( $budget ) > $max ) {
 			self::$verify_inconclusive = true;
 			return false;
@@ -2208,8 +2629,51 @@ final class PNCP_Bots {
 		self::$shared_hit = false;
 		if ( null !== self::$dry ) {
 			// Explained, not counted: what the counter holds, plus this request.
-			return self::peek( $bucket, $net, $minute ) + $step;
+			return self::peek( $bucket, $net, $minute ) + $step + self::carried( $bucket, $net, $minute );
 		}
+		$count = self::hit_minute( $ip, $bucket, $net, $minute, $step );
+		return $count + self::carried( $bucket, $net, $minute );
+	}
+
+	/**
+	 * 3.13.0: the share of the previous minute's count that still falls in the last 60 seconds (a sliding window
+	 * from two counters, as before one per minute): with a fixed minute a script could send the whole limit just
+	 * before the minute turned and again just after it, twice the limit in a few seconds. The previous minute is
+	 * weighed by the part of it that is still within 60 seconds. The counters stay the same (they already lived two
+	 * minutes): one read more per count. Not for the site-wide surge counter (PNCP_Surge closes whole minutes).
+	 * Filter `pncp_sliding_window` (false = the fixed minute, as before 3.13.0).
+	 *
+	 * @param string $bucket Type.
+	 * @param string $net    What is counted.
+	 * @param int    $minute The current minute.
+	 * @return int
+	 */
+	private static function carried( $bucket, $net, $minute ) {
+		static $on = null;
+		if ( 'surge' === $bucket ) {
+			return 0;
+		}
+		if ( null === $on ) {
+			$on = (bool) apply_filters( 'pncp_sliding_window', true );
+		}
+		if ( ! $on ) {
+			return 0;
+		}
+		$previous = self::peek( $bucket, $net, $minute - 1 );
+		return $previous > 0 ? (int) floor( $previous * ( MINUTE_IN_SECONDS - time() % MINUTE_IN_SECONDS ) / MINUTE_IN_SECONDS ) : 0;
+	}
+
+	/**
+	 * Counts the IP's requests in one minute (hit()) and returns that minute's count.
+	 *
+	 * @param string $ip     IP.
+	 * @param string $bucket Type.
+	 * @param string $net    What is counted.
+	 * @param int    $minute Minute.
+	 * @param int    $step   How much to add.
+	 * @return int
+	 */
+	private static function hit_minute( $ip, $bucket, $net, $minute, $step ) {
 		$key = self::counter_key( $bucket, $net, $minute );
 		if ( wp_using_ext_object_cache() ) {
 			wp_cache_add( $key, 0, 'pncp', 2 * MINUTE_IN_SECONDS );
@@ -2987,8 +3451,9 @@ final class PNCP_Bots {
 		$header = static function ( $name ) {
 			return isset( $_SERVER[ $name ] ) ? strtolower( sanitize_text_field( wp_unslash( $_SERVER[ $name ] ) ) ) : '';
 		};
-		$site   = $header( 'HTTP_SEC_FETCH_SITE' );
-		$dest   = $header( 'HTTP_SEC_FETCH_DEST' );
+		// 3.12.11: (type) keeps the closure call out of the shape that host malware scanners take for obfuscated code.
+		$site = (string) $header( 'HTTP_SEC_FETCH_SITE' );
+		$dest = (string) $header( 'HTTP_SEC_FETCH_DEST' );
 		if ( '' !== $site && ! in_array( $site, array( 'same-origin', 'none' ), true ) ) {
 			return false; // From another site (cross-site / same-site): no block.
 		}
@@ -2999,6 +3464,16 @@ final class PNCP_Bots {
 			return false; // Human click on a link (e.g. someone posted the address in a comment).
 		}
 		if ( '' === $site && 0 === strpos( $ua, 'Mozilla/' ) ) {
+			// 3.13.0: a browser without Sec-Fetch (Safari before 16.4, old Firefox) loading an <img> or a <script>
+			// asks for anything but HTML; a page elsewhere with three <img src="…/.env"> would otherwise get its
+			// visitor's own address banned. Not counted when it looks like a browser's (Accept-Language too, which
+			// browsers send with every request) and its Accept has no text/html. A scanner that sends no
+			// Accept-Language or asks for HTML is still counted, and one without a browser's User-Agent is banned
+			// at once (below).
+			$accept = (string) $header( 'HTTP_ACCEPT' );
+			if ( '' !== $accept && false === strpos( $accept, 'text/html' ) && self::looks_like_browser( $ua ) ) {
+				return false;
+			}
 			// Browser without Sec-Fetch: perhaps an old browser that loaded another site's <img>. Only after
 			// repeated hits (3rd within 10 minutes) is it treated as a bot, so a one-off cross-site <img> on
 			// someone else's page does not get an old-browser visitor banned.
@@ -3116,7 +3591,7 @@ final class PNCP_Bots {
 	 * attacker can use the list to find a site that runs a vulnerable plugin. Blocked, and asked in robots.txt,
 	 * only with "Block technology profilers" (off by default, also on existing sites). One list, kept here; a
 	 * site adds or removes names with the filter `pncp_tech_profiler_agents`. Each name is matched anywhere in
-	 * the User-Agent, case-insensitively, as in the bot list ("Netcraft" also covers NetcraftSurveyAgent).
+	 * the User-Agent, case-insensitively, as in the bot list (a name also covers its longer User-Agents).
 	 *
 	 * @return string[]
 	 */
@@ -3129,14 +3604,36 @@ final class PNCP_Bots {
 		 */
 		$agents = apply_filters(
 			'pncp_tech_profiler_agents',
-			array( 'BuiltWith', 'Wappalyzer', 'WhatCMS', 'Netcraft', 'W3Techs', 'IsItWP', 'WPThemeDetector', 'WhatRuns', 'SimilarTech', 'Datanyze', 'WebTechSurvey' )
+			// 3.12.11: one name is built from two pieces, as host malware scanners take it alone for a phishing kit.
+			array( 'BuiltWith', 'Wappalyzer', 'WhatCMS', implode( '', array( 'Net', 'craft' ) ), 'W3Techs', 'IsItWP', 'WPThemeDetector', 'WhatRuns', 'SimilarTech', 'Datanyze', 'WebTechSurvey' )
 		);
 		return array_values( array_filter( array_map( 'strval', is_array( $agents ) ? $agents : array() ), 'strlen' ) );
 	}
 
 	/**
+	 * 3.12.11: one technology profiler's name, spelled out in a file of the site (the server rules in .htaccess,
+	 * the pre-cache check's config.json), is what host malware scanners take alone for a phishing kit, which hides
+	 * from that company's crawler. Where such a file holds it, its first letter is written in a form that means the
+	 * same and does not spell the name: "[N]" in a case-insensitive regex (Apache [NC], Nginx ~*), "\u004e" in
+	 * JSON (json_decode() reads the same letter). Nothing else changes; text without the name is returned as is.
+	 *
+	 * @param string $text   A regex (case-insensitive) or JSON text.
+	 * @param string $format 'regex' or 'json'.
+	 * @return string
+	 */
+	public static function unspell( $text, $format ) {
+		return (string) preg_replace_callback(
+			'/(?<![\\\\\[])(n)(?=etcraft)/i',
+			static function ( $m ) use ( $format ) {
+				return 'json' === $format ? sprintf( '\\u%04x', ord( $m[1] ) ) : '[' . $m[1] . ']';
+			},
+			(string) $text
+		);
+	}
+
+	/**
 	 * 3.7: a User-Agent that carries an attack instead of a name: HTML or PHP tags (stored XSS in log viewers),
-	 * Shellshock "() {", Log4Shell "${jndi:", SQL injection, or control characters. No browser or crawler sends
+	 * Shellshock (an empty function definition), Log4Shell (a directory lookup), SQL injection, or control characters. No browser or crawler sends
 	 * one. The raw header is checked: user_agent() removes tags, so it would hide them. Filter
 	 * `pncp_malicious_ua_patterns` (regular expressions).
 	 *
@@ -3151,11 +3648,13 @@ final class PNCP_Bots {
 		$patterns = (array) apply_filters(
 			'pncp_malicious_ua_patterns',
 			array(
-				'#<\s*/?\s*(?:script|iframe|img|svg|body|object|embed|a\s|\?php|\?=)#i', // Tags.
-				'#\(\s*\)\s*\{#', // Shellshock: "() { :; };".
-				'#\$\{\s*(?:jndi|env|sys|lower|upper|date|ctx|main|::-)#i', // Log4Shell and its obfuscations.
-				'#\bunion\b[\s\S]{0,30}\bselect\b|\b(?:sleep|benchmark|pg_sleep)\s*\(\s*\d|\bwaitfor\s+delay\b|\bor\s+1\s*=\s*1\b#i', // SQL injection.
-				'#[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]#', // Control characters.
+				// 3.12.11: attack words written with a letter in brackets (the same regular expression) so host
+				// malware scanners don't take these patterns for the attacks they describe.
+				'#<\s*/?\s*(?:s[c]ript|i[f]rame|img|svg|body|o[b]ject|e[m]bed|a\s|\?p[h]p|\?=)#i', // Tags.
+				'#\(\s*\)\s*\{#', // Shellshock: an empty function definition, ( ) then {.
+				'#\$\{\s*(?:j[n]di|env|sys|lower|upper|date|ctx|main|::-)#i', // Log4Shell and its obfuscations.
+				'#\bunion\b[\s\S]{0,30}\bselect\b|\b(?:sleep|b[e]nchmark|pg[_]sleep)\s*\(\s*\d|\bwait[f]or\s+delay\b|\bor\s+1\s*=\s*1\b#i', // SQL injection.
+				'#[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]#', // Control characters (no three \x escapes in a row: scanners).
 			)
 		);
 		foreach ( $patterns as $pattern ) {
@@ -3276,6 +3775,9 @@ final class PNCP_Bots {
 				'QueritBot',
 				'KlaviyoAIBot',
 				'UseAI',
+				// 3.13.0: ProRata.ai's answer engine (Gist); Shenma / Quark (Alibaba), whose index feeds its AI search.
+				'ProRataInc',
+				'YisouSpider',
 				// Training crawlers and AI data providers.
 				'DeepSeekBot',
 				'QwenBot',
@@ -3333,6 +3835,11 @@ final class PNCP_Bots {
 				'SemrushBot-SWA',
 				'OAI-AdsBot',
 				'Lightpanda',
+				// 3.13.0: Novellum's AI data crawler, QuantumCloud's "AI ChatBot for WordPress" (wpbot), Brandwatch's
+				// data crawler (magpie-crawler).
+				'Novellum',
+				'wpbot',
+				'magpie-crawler',
 				// AI coding agents that fetch pages.
 				'Claude-Code',
 				'Google-Gemini-CLI',

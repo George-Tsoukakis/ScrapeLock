@@ -282,7 +282,7 @@ if ( 55 <= time() % 60 ) {
 }
 PNCP_Log::cache_delete( $pncp_budget_key );
 for ( $pncp_i = 1; $pncp_i <= 5; $pncp_i++ ) {
-	PNCP_Bots::is_verified_crawler( 'apple', '198.18.7.' . $pncp_i );
+	PNCP_Bots::is_verified_crawler( 'apple', '198.18.' . $pncp_i . '.7' ); // 3.13.0: each in its own /24 (a /24 gets a quarter first).
 }
 t( 'DNS: από 5 διαφορετικές IP μόνο 3 αναζητήσεις (το όριο)', 3 === $pncp_dns_calls, (string) $pncp_dns_calls );
 // Άλλο αίτημα πήρε στο μεταξύ μία θέση: η αύξηση ξεκινά από εκεί, όχι από την τιμή που διαβάστηκε πριν.

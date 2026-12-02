@@ -729,7 +729,8 @@ final class PNCP_Stealth {
 				$lines[] = 'RewriteRule ^(' . $q . '/[0-9a-f]{6}/.*?)' . $token . '(.*)$ $1' . $word . '$2 [DPI]';
 			}
 			foreach ( $config['map'] as $alias => $entry ) {
-				$lines[] = 'RewriteRule ^' . $q . '/' . $alias . '/(.+\.(?:' . $ext . '))$ ' . $entry['path'] . '/$1 [L,NC]';
+				$lines[] = 'RewriteRule ^' . $q . '/' . $alias . '/(.+\.(?:' . $ext . '))$ '
+					. $entry['path'] . '/$1 [L,NC]';
 			}
 			$lines = array_merge( $lines, self::sibling_lines( 'apache', $q, $base, $config ) );
 			if ( ! empty( $s['stealth_endpoints'] ) ) {
@@ -759,7 +760,8 @@ final class PNCP_Stealth {
 			$lines[] = 'rewrite "^(' . $prefix . '/[0-9a-f]{6}/.*?)' . $token . '(.*)$" $1' . $word . '$2;';
 		}
 		foreach ( $config['map'] as $alias => $entry ) {
-			$lines[] = 'rewrite "(?i)^' . $prefix . '/' . $alias . '/(.+\.(?:' . $ext . '))$" ' . $entry['path'] . '/$1 last;';
+			$lines[] = 'rewrite "(?i)^' . $prefix . '/' . $alias . '/(.+\.(?:' . $ext . '))$" '
+				. $entry['path'] . '/$1 last;';
 		}
 		$lines = array_merge( $lines, self::sibling_lines( 'nginx', $prefix, $base, $config ) );
 		if ( ! empty( $s['stealth_endpoints'] ) ) {
@@ -1094,12 +1096,14 @@ final class PNCP_Stealth {
 	/**
 	 * 3.12.6: the addresses of the pages changed (Stealth on, off, another map): the page cache plugins' stored
 	 * pages (WP Rocket, LiteSpeed Cache, W3 Total Cache and the others pncp_purge_page_cache() knows) are emptied,
-	 * so no stored page keeps addresses the server rules no longer serve. A CDN's cache is not: purge it there.
+	 * so no stored page keeps addresses the server rules no longer serve. 3.13.0: Bunny's cache too (PNCP_Bunny::queue_purge()).
 	 */
 	private static function purge_page_cache() {
 		if ( function_exists( 'pncp_purge_page_cache' ) ) {
 			pncp_purge_page_cache();
 		}
+		// 3.13.0: and Bunny's cache, when the site is connected to Bunny (rate-limited, never in a visitor's request).
+		do_action( 'pncp_bunny_queue_purge', 'stealth' );
 	}
 
 	/**
@@ -1970,7 +1974,8 @@ final class PNCP_Stealth {
 				$path .= $sep . preg_quote( $segment, '~' );
 			}
 			// 3.12.8: also after a quote escaped in an attribute (style="background:url(&quot;/wp-content/…&quot;)").
-			$alts[]       = '(?:(?:https?:)?' . $sep . $sep . '(?:' . implode( '|', $hosts ) . ')|(?<=[\s"\'(=,]|&quot;|&#039;|&#39;|&#34;|&apos;))' . $path . '(*MARK:' . $key . ')';
+			$alts[]       = '(?:(?:https?:)?' . $sep . $sep . '(?:' . implode( '|', $hosts ) . ')|(?<=[\s"\'(=,]|&quot;|&#039;|&#39;|&#34;|&apos;))'
+				. $path . '(*MARK:' . $key . ')';
 			$repl[ $key ] = $item;
 		}
 		if ( ! $alts ) {
@@ -2074,7 +2079,8 @@ final class PNCP_Stealth {
 			},
 			self::hosts( true )
 		);
-		$regex = '~(?:(?:https?:)?' . $sep . $sep . '(?:' . implode( '|', $hosts ) . ')|(?<=[\s"\'(=,]))' . $path . $sep . '([0-9a-f]{6})((?:' . $sep . '(?:[^\s"\'<>(),\\\\?#&]|\\\\/)*)?)~';
+		$regex = '~(?:(?:https?:)?' . $sep . $sep . '(?:' . implode( '|', $hosts ) . ')|(?<=[\s"\'(=,]))'
+			. $path . $sep . '([0-9a-f]{6})((?:' . $sep . '(?:[^\s"\'<>(),\\\\?#&]|\\\\/)*)?)~';
 		$out   = preg_replace_callback(
 			$regex,
 			function ( $m ) use ( $words, $map ) {
@@ -2493,7 +2499,7 @@ final class PNCP_Stealth {
 				(array) $urls,
 				function ( $u ) {
 					$href = is_array( $u ) ? ( isset( $u['href'] ) ? (string) $u['href'] : '' ) : (string) $u;
-					return false === strpos( $href, 's.w.org' );
+					return ! preg_match( '~s\.w\.org~', $href );
 				}
 			)
 		);
@@ -2543,7 +2549,7 @@ final class PNCP_Stealth {
 				'fix'   => $stealth,
 			),
 			'emoji'         => array(
-				'label' => __( 'The WordPress emoji script (s.w.org, _wpemojiSettings)', 'scrapelock' ),
+				'label' => __( 'The WordPress emoji script (wp-emoji, _wpemojiSettings) and its image server', 'scrapelock' ),
 				'in'    => 'html',
 				're'    => '~_wpemojiSettings|wp-emoji|s\.w\.org~i',
 				'hide'  => true,
@@ -2728,13 +2734,13 @@ final class PNCP_Stealth {
 				'kind' => 'page',
 			),
 		);
+		// get_posts() skips the query filters by default (suppress_filters), as wanted here.
 		$posts = get_posts(
 			array(
-				'numberposts'      => 1,
-				'post_status'      => 'publish',
-				'post_type'        => 'post',
-				'has_password'     => false,
-				'suppress_filters' => true,
+				'numberposts'  => 1,
+				'post_status'  => 'publish',
+				'post_type'    => 'post',
+				'has_password' => false,
 			)
 		);
 		if ( $posts ) {

@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       ScrapeLock – Content & AI Bot Protection
  * Description:       Protects your content: makes copying text and images harder, hides the text in the REST API, GraphQL and RSS, blocks scrapers, AI bots and fake Googlebots, temporarily blocks persistent IPs, protects XML feeds with a token and adds an optional watermark. Lockdown freezes every change to the site until it is unlocked with an authenticator app. Forms, cart, checkout and search engines are not affected.
- * Version:           3.12.10
+ * Version:           3.13.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            CodeBunny
@@ -19,7 +19,7 @@ if ( defined( 'PNCP_VERSION' ) ) {
 	return;
 }
 
-define( 'PNCP_VERSION', '3.12.10' );
+define( 'PNCP_VERSION', '3.13.0' );
 define( 'PNCP_FILE', __FILE__ );
 define( 'PNCP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'PNCP_URL', plugin_dir_url( __FILE__ ) );
@@ -131,8 +131,9 @@ PNCP_Site_Files::init(); // 3.10.1: apple-touch-icon.png and OneSignalSDKWorker.
 PNCP_Fluent_Community::init(); // 3.11: FluentCommunity's portal in the content addresses, its members' REST reads off the REST limit.
 PNCP_Traffic::init(); // 3.12: every request from the CDN logs, the access log and WordPress (off until turned on).
 PNCP_Signin_Hint::init(); // 3.12.5: the cookie that tells the page's script the browser is signed in (screenshot blur).
-// 3.11: the translations shipped in languages/ (Greek). WordPress 6.7+ finds them through "Domain Path" on its own;
-// 6.2 to 6.6 need this. A language pack in wp-content/languages/plugins/ is still read first.
+// 3.11: the translations shipped in languages/ (Greek). WordPress 6.7+ finds them through "Domain Path" on its own
+// (not for a network-activated plugin); 6.2 to 6.6 need this. A language pack in wp-content/languages/plugins/ is
+// still read first.
 add_action( 'init', 'pncp_load_textdomain', 0 );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
@@ -142,9 +143,29 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 
 /**
  * Loads the plugin's own translations (languages/), after a language pack in wp-content/languages/plugins/.
+ *
+ * 3.12.13: what load_plugin_textdomain() did, without calling it. On every version the folder is given to
+ * WordPress's just-in-time loading, which reads a language pack first; WordPress 6.7+ does that itself from
+ * "Domain Path" for a plugin activated on the site, but not for one activated on the whole network. WordPress
+ * 6.2 to 6.6 also loaded the file at once, so here too: the language pack, else the plugin's own file.
  */
 function pncp_load_textdomain() {
-	load_plugin_textdomain( 'scrapelock', false, dirname( plugin_basename( PNCP_FILE ) ) . '/languages' );
+	global $wp_textdomain_registry, $l10n;
+	$dir = PNCP_DIR . 'languages';
+	if ( $wp_textdomain_registry instanceof WP_Textdomain_Registry ) {
+		$wp_textdomain_registry->set_custom_path( 'scrapelock', $dir );
+	}
+	// If just-in-time loading was tried before (nothing found), it may try again.
+	if ( isset( $l10n['scrapelock'] ) && $l10n['scrapelock'] instanceof NOOP_Translations ) {
+		unset( $l10n['scrapelock'] );
+	}
+	if ( version_compare( (string) get_bloginfo( 'version' ), '6.7', '<' ) ) {
+		$locale = determine_locale();
+		$mofile = 'scrapelock-' . $locale . '.mo';
+		if ( ! load_textdomain( 'scrapelock', WP_LANG_DIR . '/plugins/' . $mofile, $locale ) ) {
+			load_textdomain( 'scrapelock', $dir . '/' . $mofile, $locale );
+		}
+	}
 }
 
 /**
@@ -310,6 +331,11 @@ function pncp_upgrade() {
 		if ( version_compare( $from_settings, '3.12.6', '<' ) ) {
 			$added += PNCP_Options::new_in_3126();
 		}
+		// 3.13.0: "Hide the author archives too" and "refuse full-size originals without a Referer" start off on
+		// existing sites (new installs: install_values_31214()). Stored now, so an export or a settings list shows them.
+		if ( version_compare( $from_settings, '3.13.0', '<' ) ) {
+			$added += PNCP_Options::new_in_31214();
+		}
 		$added = array_diff_key( $added, $stored );
 		// 3.4: the automatic Emergency Mode only tells the administrator on new installs; a site that had it on
 		// keeps starting it on its own, as before.
@@ -414,6 +440,9 @@ function pncp_upgrade() {
 	PNCP_Geo::upgrade();
 	// 3.6.1: options that are read rarely but were autoloaded (or that older versions stored autoloaded) are not.
 	pncp_upgrade_autoload();
+	// 3.13.0: server addresses learned from the old self-signature (X-ScrapeLock-Self, replayable) are checked
+	// again once (PNCP_Server_Ips::purge_legacy()).
+	PNCP_Server_Ips::purge_legacy();
 	update_option( 'pncp_version', PNCP_VERSION, true ); // Autoloaded: read on every request by pncp_maybe_upgrade().
 	PNCP_Options::flush();
 	// The rest touches files (mu-plugins, wp-config.php, uploads/.htaccess), downloads lists and empties the

@@ -258,6 +258,25 @@ final class PNCP_Lockdown {
 	private static $core_from = '';
 
 	/**
+	 * 3.13.0: this request came from the unlock screen on the sign-in page (login_screen()): back() returns there.
+	 *
+	 * @var bool
+	 */
+	private static $via_login = false;
+
+	/**
+	 * 3.13.0: ScrapeLock itself is redirecting (back()): keep_in_reach() leaves it alone.
+	 *
+	 * @var bool
+	 */
+	private static $redirecting = false;
+
+	/**
+	 * 3.13.0: the action of the unlock screen on the sign-in page (wp-login.php?action=…).
+	 */
+	const LOGIN_ACTION = 'scrapelock-unlock';
+
+	/**
 	 * Registers the hooks.
 	 */
 	public static function init() {
@@ -328,7 +347,15 @@ final class PNCP_Lockdown {
 		add_action( PNCP_Log::CRON, array( __CLASS__, 'expire_window' ), 5 );
 		add_action( PNCP_Log::CRON, array( __CLASS__, 'maintain_files' ), 6 );
 		add_action( PNCP_Log::CRON, array( __CLASS__, 'mail_updates' ), 7 );
+		// 3.13.0: an administrator can always get in while locked. After signing in, the Dashboard instead of the
+		// profile page WordPress picks for accounts that cannot edit posts; an unlock screen on the sign-in page,
+		// which does not go through wp-admin (another plugin or the theme may send accounts without administrator
+		// rights away from wp-admin, and the lock takes those rights away); a redirect away from wp-admin goes there.
+		add_filter( 'login_redirect', array( __CLASS__, 'login_redirect' ), 9999, 3 );
+		add_action( 'login_form_' . self::LOGIN_ACTION, array( __CLASS__, 'login_screen' ) );
+		add_action( 'lostpassword_post', array( __CLASS__, 'lost_password_mail' ), 10, 2 );
 		if ( is_admin() ) {
+			add_filter( 'wp_redirect', array( __CLASS__, 'keep_in_reach' ), PHP_INT_MAX, 2 );
 			add_action( 'admin_post_' . self::ACTION, array( __CLASS__, 'handle' ) );
 			add_action( 'admin_notices', array( __CLASS__, 'notices' ) );
 			add_action( 'network_admin_notices', array( __CLASS__, 'notices' ) );
@@ -1737,10 +1764,34 @@ final class PNCP_Lockdown {
 		if ( $level < 1 ) {
 			return $caps;
 		}
+		// 3.13.0: the account's own profile can be looked at (not saved: a POST, AJAX or REST asks again and is
+		// refused, and keep_login() keeps the email and password as they are anyway).
+		if ( 'edit_user' === $cap && isset( $args[0] ) && (int) $args[0] === (int) $user_id && self::profile_view() ) {
+			return $caps;
+		}
 		if ( $level > 1 || self::limited_refuses( (array) $caps, (string) $cap, (int) $user_id, (array) $args ) ) {
 			return array( 'do_not_allow' );
 		}
 		return $caps;
+	}
+
+	/**
+	 * 3.13.0: is this request the page view of the account's own profile in wp-admin (GET, after the page's load
+	 * hook, so only while WordPress draws the page: not in the handlers plugins run before it)?
+	 *
+	 * @return bool
+	 */
+	private static function profile_view() {
+		global $pagenow;
+		if ( ! is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || ! isset( $_SERVER['REQUEST_METHOD'] ) || 'GET' !== $_SERVER['REQUEST_METHOD'] ) {
+			return false;
+		}
+		if ( 'profile.php' === $pagenow ) {
+			return (bool) did_action( 'load-profile.php' );
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only which user's page is shown.
+		$id = isset( $_GET['user_id'] ) ? absint( $_GET['user_id'] ) : 0;
+		return 'user-edit.php' === $pagenow && did_action( 'load-user-edit.php' ) && get_current_user_id() === $id;
 	}
 
 	/**
@@ -2238,6 +2289,10 @@ final class PNCP_Lockdown {
 			$data['user_email'] = $old->user_email;
 			$data['user_pass']  = $old->user_pass;
 			self::refused( 'login:' . (int) $user_id );
+			if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'WP_CLI' ) ) {
+				// 3.13.0: WP-CLI would report "Success" for a change that was not made.
+				WP_CLI::warning( __( 'The site is locked with ScrapeLock Lockdown: the email address and password of staff accounts are kept as they are. To change them, unlock first (or add SCRAPELOCK_UNLOCK to wp-config.php: wp config set SCRAPELOCK_UNLOCK true --raw --type=constant).', 'scrapelock' ) );
+			}
 		}
 		return $data;
 	}
@@ -2261,7 +2316,30 @@ final class PNCP_Lockdown {
 	 * @return bool
 	 */
 	public static function allow_password_reset( $allow, $user_id ) {
+		// 3.13.0: the account's email gets the ways in instead (lost_password_mail()).
 		return self::is_locked() && self::is_staff( (int) $user_id ) ? false : $allow;
+	}
+
+	/**
+	 * 3.13.0: "Lost your password" for a staff account while locked: no reset link (allow_password_reset()), but
+	 * the account's own email address is told why and how to get in (at most once an hour per account).
+	 *
+	 * @param WP_Error      $errors    Errors so far.
+	 * @param WP_User|false $user_data The account asked for.
+	 */
+	public static function lost_password_mail( $errors, $user_data = false ) {
+		if ( ! $user_data instanceof WP_User || ! self::is_locked() || ! self::is_staff( $user_data->ID ) || ( $errors instanceof WP_Error && $errors->has_errors() ) ) {
+			return;
+		}
+		$key = 'pncp_ld_lost_' . (int) $user_data->ID;
+		if ( get_site_transient( $key ) ) {
+			return;
+		}
+		set_site_transient( $key, 1, HOUR_IN_SECONDS );
+		$text = __( 'Someone asked for a password reset of your account. Password resets of staff accounts are off while the site is locked with ScrapeLock Lockdown, so no reset link was sent. If it was not you, you can ignore this email.', 'scrapelock' )
+			. "\n\n" . __( 'If you still know your password, sign in: you can always reach the Dashboard and the Lockdown page while the site is locked, and unlock it with your authenticator app or a recovery code.', 'scrapelock' )
+			. "\n\n" . self::emergency_text();
+		wp_mail( $user_data->user_email, wp_specialchars_decode( (string) get_option( 'blogname' ), ENT_QUOTES ) . ': ' . __( 'Password reset while the site is locked', 'scrapelock' ), $text );
 	}
 
 	/**
@@ -2565,33 +2643,45 @@ final class PNCP_Lockdown {
 	}
 
 	/**
-	 * The first line of the file with the copy of the wrong-code counters: PHP that stops at once, so a web
-	 * request to the file shows nothing (a .json file is shown as it is by the web server).
+	 * 3.4.1 to 3.12.10: the first line of the copy of the wrong-code counters (fails.php): PHP that stops at once.
+	 * 3.12.11: the copy is fails.json in a private folder (plain JSON); a fails.php is read once more and moved
+	 * (fails_migrate()).
 	 */
 	const FAILS_HEAD = "<?php exit; ?>\n";
 
 	/**
-	 * The index.php of the folder of that file: no folder listing on servers that would show one.
+	 * 3.4.1 to 3.12.10: the index.php of the folder of that file (3.12.11: an index.html, see PNCP_Seal::ensure_dir()).
 	 */
 	const FAILS_INDEX = "<?php\n// Silence is golden.\n";
 
 	/**
-	 * The folder of the copy of the wrong-code counters: a sub-folder of the must-use plugins folder, whose
-	 * files WordPress never loads (it only loads the PHP files directly in that folder).
+	 * The guard's data folder (PNCP_Seal::data_dir()): a sub-folder of the must-use plugins folder, whose files
+	 * WordPress never loads (it only loads the PHP files directly in that folder).
 	 *
 	 * @return string
 	 */
 	public static function fails_dir() {
-		return PNCP_Paths::mu_plugins() . '/scrapelock-lockdown-data';
+		return PNCP_Seal::data_dir();
 	}
 
 	/**
-	 * The file with the copy of the wrong-code counters (next to the guard, see fails_read()). 3.4.1: a PHP file
-	 * that starts with FAILS_HEAD, then the JSON, so the web server never shows its content.
+	 * The file with the copy of the wrong-code counters next to the guard (see fails_read()). 3.12.11: fails.json in
+	 * the private folder of the guard's data folder (its name is made from the keys, so on a server that ignores
+	 * .htaccess nobody finds it).
 	 *
 	 * @return string
 	 */
 	public static function fails_file() {
+		return PNCP_Seal::guard_private_dir() . '/' . PNCP_Seal::FAILS_FILE;
+	}
+
+	/**
+	 * 3.12.11: where 3.4.1 to 3.12.10 kept that copy: fails.php (FAILS_HEAD, then the JSON). Read once more, moved
+	 * and deleted (fails_migrate()).
+	 *
+	 * @return string
+	 */
+	public static function fails_file_legacy_php() {
 		return self::fails_dir() . '/fails.php';
 	}
 
@@ -2606,10 +2696,11 @@ final class PNCP_Lockdown {
 	}
 
 	/**
-	 * Is this a file of the counters' folder exactly as ScrapeLock writes it, which cannot run any code? Its
-	 * index.php, or the counters file: FAILS_HEAD and then text without "<" (the JSON is written with "<" and
-	 * ">" escaped), so nothing after the first line can open PHP again. The file integrity check does not note
-	 * them (they change on every wrong code); a file there with anything else in it is checked like any other.
+	 * Is this a file of the guard's data folder exactly as ScrapeLock writes it, which cannot run any code? The file
+	 * integrity check only looks at files that can run code: there, the .htaccess (3.12.11) and, until they are
+	 * moved, the index.php and the counters file of 3.12.10 (FAILS_HEAD and then text without "<": the JSON was
+	 * written with "<" and ">" escaped, so nothing after the first line can open PHP again). The data itself
+	 * (3.12.11) is JSON, which never runs. A file there with anything else in it is checked like any other.
 	 *
 	 * @param string $path File.
 	 * @return bool
@@ -2620,7 +2711,7 @@ final class PNCP_Lockdown {
 			return false;
 		}
 		$name = basename( $path );
-		if ( 'index.php' !== $name && 'fails.php' !== $name ) {
+		if ( 'index.php' !== $name && 'fails.php' !== $name && '.htaccess' !== $name ) {
 			return false;
 		}
 		clearstatcache( true, $path );
@@ -2634,6 +2725,9 @@ final class PNCP_Lockdown {
 		}
 		if ( 'index.php' === $name ) {
 			return self::FAILS_INDEX === $data;
+		}
+		if ( '.htaccess' === $name ) {
+			return PNCP_Seal::BEACON_HTACCESS === $data;
 		}
 		return 0 === strpos( $data, self::FAILS_HEAD ) && false === strpos( substr( $data, strlen( self::FAILS_HEAD ) ), '<' );
 	}
@@ -2673,10 +2767,36 @@ final class PNCP_Lockdown {
 	}
 
 	/**
+	 * 3.12.11: the signed counters in a counters file, whichever format: fails.json (JSON), or a fails.php /
+	 * fails-<hex>.php of 3.4.1 to 3.12.10 (FAILS_HEAD, then the JSON).
+	 *
+	 * @param string $path File.
+	 * @return array{rows: array<string, mixed>, seq: int, raw: array<string, mixed>|null}
+	 */
+	private static function fails_parse_file( $path ) {
+		clearstatcache( true, $path );
+		$text = is_readable( $path ) ? (string) file_get_contents( $path ) : ''; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		if ( '.php' === substr( $path, -4 ) ) {
+			$text = 0 === strpos( $text, self::FAILS_HEAD ) ? substr( $text, strlen( self::FAILS_HEAD ) ) : '';
+		}
+		return self::fails_parse( '' === $text ? false : $text );
+	}
+
+	/**
+	 * The files a copy of the counters may be in: next to the guard and next to the lock file, in the format of
+	 * 3.12.11 and in that of 3.4.1 to 3.12.10.
+	 *
+	 * @return string[]
+	 */
+	private static function fails_paths() {
+		return array_merge( array( self::fails_file(), self::fails_file_legacy_php() ), PNCP_Seal::beacon_fails_paths() );
+	}
+
+	/**
 	 * The counters in the file, if it matches its signature (otherwise none): rows and the number of their save.
 	 * 3.4.1: a .json file left by 3.4.0 still counts (so the upgrade does not set the counters back): it is moved
 	 * into the new file, then deleted. Also the copy next to the lock file (the weaker lock), whichever of them
-	 * is furthest on.
+	 * is furthest on. 3.12.11: also the files of 3.12.10 (until fails_migrate() has moved them).
 	 *
 	 * @return array{rows: array<string, mixed>, seq: int}
 	 */
@@ -2686,17 +2806,13 @@ final class PNCP_Lockdown {
 			'seq'  => 0,
 			'raw'  => null,
 		);
-		foreach ( array_merge( array( self::fails_file() ), PNCP_Seal::beacon_fails_paths() ) as $path ) {
+		foreach ( self::fails_paths() as $path ) {
 			if ( ! is_readable( $path ) ) {
 				continue;
 			}
-			clearstatcache( true, $path );
-			$text = (string) file_get_contents( $path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-			if ( 0 === strpos( $text, self::FAILS_HEAD ) ) {
-				$one = self::fails_parse( substr( $text, strlen( self::FAILS_HEAD ) ) );
-				if ( $one['seq'] > $file['seq'] ) {
-					$file = $one;
-				}
+			$one = self::fails_parse_file( $path );
+			if ( $one['seq'] > $file['seq'] ) {
+				$file = $one;
 			}
 		}
 		$legacy = self::fails_file_legacy();
@@ -2725,10 +2841,37 @@ final class PNCP_Lockdown {
 	/**
 	 * 3.4.1: moves the counters of a .json file left by 3.4.0 (shown by the web server to anyone) into the new
 	 * file and deletes it, on the upgrade and in the hourly check, so it does not wait until a code is checked.
+	 * 3.12.11: the same for the fails.php and fails-<hex>.php of 3.4.1 to 3.12.10: the copy that is furthest on is
+	 * written into fails.json (next to the guard, or next to the lock file), and the old files are deleted once
+	 * fails.json holds it (or there is neither a guard nor a lock file to keep it next to).
 	 */
 	public static function fails_migrate() {
 		if ( file_exists( self::fails_file_legacy() ) ) {
 			self::fails_file_read();
+		}
+		$old = array();
+		foreach ( self::fails_paths() as $path ) {
+			if ( '.php' === substr( $path, -4 ) && file_exists( $path ) ) {
+				$old[] = $path;
+			}
+		}
+		if ( ! $old ) {
+			return;
+		}
+		$best = array( 'seq' => 0 );
+		foreach ( $old as $path ) {
+			$one = self::fails_parse_file( $path );
+			if ( $one['seq'] > $best['seq'] ) {
+				$best = $one;
+			}
+		}
+		$to   = self::fails_target();
+		$keep = '' === $to ? false : ( $best['seq'] > self::fails_parse_file( $to )['seq'] && isset( $best['raw'] ) && ! self::fails_file_put( $best['raw'], $to ) );
+		if ( $keep ) {
+			return; // Not written yet: the old files still count, and are moved next time.
+		}
+		foreach ( $old as $path ) {
+			wp_delete_file( $path );
 		}
 	}
 
@@ -2737,9 +2880,12 @@ final class PNCP_Lockdown {
 	 * counters left by 3.4.0 is moved (see fails_migrate()), and a site locked without the guard file and
 	 * without any signed copy outside the database (locked by 3.4.0 without the guard, or while no folder could
 	 * be written) gets its signed lock file as soon as a folder can be written. Until then, deleting the Lockdown
-	 * data in the database would open the lock without it being noticed.
+	 * data in the database would open the lock without it being noticed. 3.12.11: first, the files of 3.12.10 are
+	 * moved into the new ones (PNCP_Seal::migrate_files()).
 	 */
 	public static function maintain_files() {
+		PNCP_Seal::migrate_files();
+		PNCP_Seal::migrate_guard_values(); // 3.13.0: the plugin and theme lists out of guard.json.
 		self::fails_migrate();
 		if ( self::server_unlocked() || '' !== self::tampered() ) {
 			return;
@@ -2754,7 +2900,7 @@ final class PNCP_Lockdown {
 		// With the generations of the state stored now: an unlock that runs meanwhile removes the files first and
 		// signs a higher generation, so a file written here a moment later no longer counts (seal_check()).
 		if ( PNCP_Seal::write_lock_files( true, (int) $state['until'], (int) $state['gen'], (int) $state['snap'] ) ) {
-			$path = PNCP_Seal::guard_installed() ? PNCP_Seal::path() : PNCP_Seal::beacon_path();
+			$path = PNCP_Seal::guard_installed() ? PNCP_Seal::path() : PNCP_Seal::beacon_folder(); // 3.12.11: not the private folder's name.
 			self::event( 'lock_file', PNCP_Seal::short_path( $path ) );
 		}
 	}
@@ -2773,35 +2919,28 @@ final class PNCP_Lockdown {
 	}
 
 	/**
-	 * Writes the counters file (and its folder with an index.php), unless the file already holds a later save.
-	 * The file is locked while it is read and written, so an older copy never overwrites a newer one.
+	 * Writes the counters file (and its private folder with an index.html), unless the file already holds a later
+	 * save. The file is locked while it is read and written, so an older copy never overwrites a newer one.
+	 * 3.12.11: plain JSON (fails.json).
 	 *
 	 * @param array<string, mixed> $stored Rows, seq and signature.
-	 * @param string               $path   3.4.1: the file (see fails_target()). The folder of the lock file is
-	 *                                     never created here: it is there with the lock file.
+	 * @param string               $path   3.4.1: the file (see fails_target()). The private folder is made only
+	 *                                     inside a folder that is there already (the guard's, or the lock file's).
 	 * @return bool Whether the file holds this save (or a later one) now.
 	 */
 	private static function fails_file_put( $stored, $path ) {
 		$dir = dirname( $path );
-		// phpcs:disable WordPress.WP.AlternativeFunctions -- Small data files of the guard; flock() needs a handle from fopen().
-		if ( self::fails_file() === $path ) {
-			if ( ! is_dir( $dir ) ) {
-				if ( ! wp_is_writable( dirname( $dir ) ) || ! wp_mkdir_p( $dir ) ) {
-					return false;
-				}
-				PNCP_File_Owner::restore( $dir, null ); // 3.12.10: see new_file_mode().
-			}
-			if ( ! file_exists( $dir . '/index.php' ) && false !== @file_put_contents( $dir . '/index.php', self::FAILS_INDEX ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Only keeps folder listings away.
-				self::new_file_mode( $dir . '/index.php' );
-				PNCP_File_Owner::restore( $dir . '/index.php', null );
-			}
-		} elseif ( ! is_dir( $dir ) ) {
+		if ( self::fails_file() === $path && ! PNCP_Seal::ensure_dir( self::fails_dir(), true ) ) {
+			return false;
+		}
+		if ( ! is_dir( $dir ) && ( ! is_dir( dirname( $dir ) ) || ! PNCP_Seal::ensure_dir( $dir, false ) ) ) {
 			return false;
 		}
 		$json = wp_json_encode( $stored, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT );
 		if ( ! is_string( $json ) ) {
 			return false;
 		}
+		// phpcs:disable WordPress.WP.AlternativeFunctions -- Small data files of the guard; flock() needs a handle from fopen().
 		$existed = file_exists( $path );
 		$handle  = @fopen( $path, 'c+' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Not writable: no copy.
 		if ( false === $handle ) {
@@ -2814,11 +2953,11 @@ final class PNCP_Lockdown {
 		$ok = false;
 		if ( flock( $handle, LOCK_EX ) ) {
 			$text = (string) stream_get_contents( $handle, -1, 0 );
-			$now  = 0 === strpos( $text, self::FAILS_HEAD ) ? self::fails_parse( substr( $text, strlen( self::FAILS_HEAD ) ) ) : array( 'seq' => 0 );
+			$now  = self::fails_parse( '' === $text ? false : $text );
 			if ( $now['seq'] >= (int) $stored['seq'] ) {
 				$ok = true;
 			} elseif ( ftruncate( $handle, 0 ) && rewind( $handle ) ) {
-				$ok = false !== fwrite( $handle, self::FAILS_HEAD . $json );
+				$ok = false !== fwrite( $handle, $json );
 				fflush( $handle );
 			}
 			flock( $handle, LOCK_UN );
@@ -2843,15 +2982,29 @@ final class PNCP_Lockdown {
 	}
 
 	/**
-	 * Removes the counters file, its folder and a .json file left by 3.4.0 (with the guard, on deactivation and
-	 * on uninstall). 3.4.1: and the copy next to the lock file.
+	 * Removes the counters files (with the guard, on deactivation and on uninstall): fails.json in every private
+	 * folder of the guard's data folder (whatever the keys), the fails.php and index.php of 3.4.1 to 3.12.10, a
+	 * .json file left by 3.4.0, and the copies next to the lock file. The folders go when nothing else is in them
+	 * (PNCP_Seal::remove_guard()).
 	 */
 	public static function fails_remove() {
-		$dir = self::fails_dir();
-		foreach ( array_merge( array( self::fails_file_legacy(), $dir . '/fails.php', $dir . '/index.php' ), PNCP_Seal::beacon_fails_paths() ) as $file ) {
+		$dir   = self::fails_dir();
+		$files = array_merge( array( self::fails_file_legacy(), self::fails_file_legacy_php(), self::fails_file() ), PNCP_Seal::beacon_fails_paths() );
+		foreach ( (array) glob( $dir . '/data-*/' . PNCP_Seal::FAILS_FILE ) as $file ) {
+			if ( is_string( $file ) && preg_match( '#/data-[0-9a-f]{20}/[^/]+$#', $file ) ) {
+				$files[] = $file;
+			}
+		}
+		foreach ( $files as $file ) {
 			if ( file_exists( $file ) ) {
 				wp_delete_file( $file );
 			}
+		}
+		// The index.php of 3.12.10, when an index.html is there instead or nothing else is left.
+		$names = is_dir( $dir ) ? array_values( array_diff( (array) scandir( $dir ), array( '.', '..' ) ) ) : array();
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		if ( in_array( 'index.php', $names, true ) && ( in_array( 'index.html', $names, true ) || 1 === count( $names ) ) && self::FAILS_INDEX === (string) file_get_contents( $dir . '/index.php' ) ) {
+			wp_delete_file( $dir . '/index.php' );
 		}
 		if ( is_dir( $dir ) ) {
 			@rmdir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Only succeeds when empty (nothing of someone else is removed).
@@ -3832,7 +3985,7 @@ final class PNCP_Lockdown {
 			return true;
 		}
 		self::$local    = $handle;
-		self::$local_id = substr( hash( 'sha256', $name . '|' . php_uname( 'n' ) . '|' . $stat['dev'] . '|' . $stat['ino'] ), 0, 16 );
+		self::$local_id = substr( hash( 'sha256', $name . '|' . (string) gethostname() . '|' . $stat['dev'] . '|' . $stat['ino'] ), 0, 16 );
 		return true;
 	}
 
@@ -4063,6 +4216,10 @@ final class PNCP_Lockdown {
 		}
 		if ( self::is_locked() && self::is_staff( $user ) ) {
 			$text = 1 === self::staff_level( $user ) ? __( 'You can keep working on orders, products, coupons, reports and content. Plugins, themes, menus and widgets, users, settings, import and export stay frozen until an administrator unlocks the site with the authenticator app.', 'scrapelock' ) : __( 'Changes from wp-admin are disabled until an administrator unlocks the site with the authenticator app.', 'scrapelock' );
+			global $pagenow;
+			if ( in_array( $pagenow, array( 'profile.php', 'user-edit.php' ), true ) ) {
+				$text .= ' ' . __( 'You can look at your profile; changes to it are not saved while the site is locked.', 'scrapelock' );
+			}
 			echo '<div class="notice notice-warning"><p><strong>' . esc_html__( 'This site is locked.', 'scrapelock' ) . '</strong> ' . esc_html( $text );
 			if ( $owner ) {
 				echo ' <a href="' . esc_url( self::page_url() ) . '">' . esc_html__( 'Unlock', 'scrapelock' ) . '</a>';
@@ -4101,6 +4258,180 @@ final class PNCP_Lockdown {
 			$text .= ' ' . __( 'Nothing changed so far.', 'scrapelock' );
 		}
 		return $text;
+	}
+
+	/* ---------- 3.13.0: always a way in ---------- */
+
+	/**
+	 * The unlock screen on the sign-in page (login_screen()).
+	 *
+	 * @param array<string, string> $args Query arguments.
+	 * @return string
+	 */
+	public static function unlock_url( $args = array() ) {
+		return add_query_arg( array_merge( array( 'action' => self::LOGIN_ACTION ), $args ), wp_login_url() );
+	}
+
+	/**
+	 * After signing in while locked: staff go to the Dashboard. WordPress sends accounts that cannot edit posts to
+	 * their profile page, and the lock takes "edit_posts" away.
+	 *
+	 * @param string                  $redirect_to Where to.
+	 * @param string                  $requested   Where the sign-in form asked to go.
+	 * @param WP_User|WP_Error|string $user        The account.
+	 * @return string
+	 */
+	public static function login_redirect( $redirect_to, $requested = '', $user = null ) {
+		if ( ! $user instanceof WP_User || ( '' !== (string) $redirect_to && 'wp-admin/' !== $redirect_to && admin_url() !== $redirect_to ) ) {
+			return $redirect_to;
+		}
+		if ( ! self::is_locked() || ! self::is_staff( $user->ID ) ) {
+			return $redirect_to;
+		}
+		return is_multisite() && ! get_active_blog_for_user( $user->ID ) && ! is_super_admin( $user->ID ) ? $redirect_to : admin_url( 'index.php' );
+	}
+
+	/**
+	 * While locked, an administrator whom another plugin or the theme sends away from wp-admin (because the lock took
+	 * the administrator rights it checks for) goes to the unlock screen on the sign-in page instead, which says why.
+	 * Only page views of wp-admin, only redirects to this site outside wp-admin; never ScrapeLock's own.
+	 *
+	 * @param string|false $location Where to.
+	 * @param int          $status   HTTP status.
+	 * @return string|false
+	 */
+	public static function keep_in_reach( $location, $status = 302 ) {
+		if ( self::$redirecting || ! is_string( $location ) || '' === $location || wp_doing_ajax() || wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) || ! did_action( 'init' ) ) {
+			return $location;
+		}
+		if ( ! isset( $_SERVER['REQUEST_METHOD'] ) || 'GET' !== $_SERVER['REQUEST_METHOD'] || ! is_user_logged_in() ) {
+			return $location;
+		}
+		global $pagenow;
+		if ( 'admin-post.php' === $pagenow && ! doing_action( 'admin_init' ) ) {
+			return $location; // An action's own answer, not a gate in front of wp-admin.
+		}
+		$to   = wp_parse_url( $location );
+		$home = wp_parse_url( home_url() );
+		if ( ! is_array( $to ) || ( isset( $to['host'] ) && ( ! isset( $home['host'] ) || strtolower( $to['host'] ) !== strtolower( (string) $home['host'] ) ) ) ) {
+			return $location; // Another site.
+		}
+		$path  = isset( $to['path'] ) ? (string) $to['path'] : '';
+		$admin = (string) wp_parse_url( admin_url(), PHP_URL_PATH );
+		if ( '' === $path || 0 === strpos( $path, $admin ) || 0 === strpos( $path . '/', $admin ) || ( ! isset( $to['host'] ) && '/' !== substr( $path, 0, 1 ) ) ) {
+			return $location; // Within wp-admin (or relative to it).
+		}
+		$query = isset( $to['query'] ) ? (string) $to['query'] : '';
+		if ( false !== strpos( $query, 'action=logout' ) || false !== strpos( $query, 'action=' . self::LOGIN_ACTION ) ) {
+			return $location;
+		}
+		if ( ! self::is_locked() || ! self::is_owner( get_current_user_id() ) ) {
+			return $location;
+		}
+		return self::unlock_url( array( 'pncp_from' => 'away' ) );
+	}
+
+	/**
+	 * The ways in when the app cannot be used, as plain text (emails, WP-CLI).
+	 *
+	 * @return string
+	 */
+	public static function emergency_text() {
+		return __( 'Lost the phone? Type one of your recovery codes instead of an app code.', 'scrapelock' )
+			. "\n" . __( 'No recovery code left? With access to the server files, add define( \'SCRAPELOCK_UNLOCK\', true ); to wp-config.php (FTP, the hosting file manager, or over SSH: wp config set SCRAPELOCK_UNLOCK true --raw --type=constant). The lock is off while the line is there: remove the app on the Lockdown page, connect a new one and lock again, then remove the line (wp config delete SCRAPELOCK_UNLOCK).', 'scrapelock' )
+			/* translators: %s: address of the unlock screen */
+			. "\n" . sprintf( __( 'wp-admin does not open (another plugin or the theme sends accounts without administrator rights away from it)? Sign in and unlock at %s', 'scrapelock' ), self::unlock_url() );
+	}
+
+	/**
+	 * The ways in when the app cannot be used, as a list (the Lockdown tab, the locked page, the unlock screen).
+	 *
+	 * @param bool $here On the unlock screen itself (no link to it).
+	 * @return string HTML.
+	 */
+	private static function emergency_html( $here = false ) {
+		return '<ul class="pncp-ld-ways">'
+			. '<li>' . esc_html__( 'Lost the phone? Type one of your recovery codes in the unlock field instead of an app code.', 'scrapelock' ) . '</li>'
+			. '<li>' . esc_html__( 'No recovery code left? With access to the server files, add this line to wp-config.php (FTP, the hosting file manager, or over SSH with WP-CLI):', 'scrapelock' )
+			. ' <code>define( \'SCRAPELOCK_UNLOCK\', true );</code> <code>wp config set SCRAPELOCK_UNLOCK true --raw --type=constant</code> '
+			. esc_html__( 'The lock is off while the line is there: remove the app on the Lockdown page, connect a new one and lock again, then remove the line.', 'scrapelock' ) . '</li>'
+			. ( $here ? '' : '<li>' . esc_html__( 'wp-admin does not open, because another plugin or the theme sends accounts without administrator rights away from it?', 'scrapelock' )
+			. ' <a href="' . esc_url( self::unlock_url() ) . '">' . esc_html__( 'Unlock on the sign-in page', 'scrapelock' ) . '</a></li>' )
+			. '<li>' . esc_html__( 'Deleting the guard file in wp-content/mu-plugins does not unlock the site: the lock is kept in the database too.', 'scrapelock' ) . '</li>'
+			. '</ul>';
+	}
+
+	/**
+	 * The unlock screen on the sign-in page (wp-login.php?action=scrapelock-unlock): for a signed-in administrator,
+	 * the state of the lock and the unlock form, which posts to this same address. It does not go through wp-admin,
+	 * so another plugin or the theme that keeps accounts without administrator rights out of wp-admin cannot keep
+	 * the owner from unlocking. The same checks as on the Lockdown tab (nonce, code, limits, see handle()).
+	 */
+	public static function login_screen() {
+		nocache_headers();
+		$user = get_current_user_id();
+		if ( ! $user ) {
+			wp_safe_redirect( wp_login_url( self::unlock_url() ) );
+			exit;
+		}
+		if ( ! self::is_owner( $user ) ) {
+			wp_die( esc_html__( 'Only administrators can lock and unlock the site.', 'scrapelock' ), '', array( 'response' => 403 ) );
+		}
+		if ( isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === $_SERVER['REQUEST_METHOD'] ) {
+			self::$via_login = true;
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Checked in handle().
+			$op = isset( $_POST['op'] ) ? sanitize_key( wp_unslash( $_POST['op'] ) ) : '';
+			if ( 'unlock' !== $op ) {
+				self::back( 'error' );
+			}
+			self::handle(); // Ends with a redirect back here.
+			exit;
+		}
+		wp_enqueue_style( 'pncp-unlock', PNCP_URL . 'assets/css/unlock.css', array(), PNCP_VERSION );
+		login_header( __( 'Unlock the site', 'scrapelock' ) );
+		echo '<div class="pncp-unlock">';
+		echo '<h1 class="pncp-unlock-title">' . esc_html__( 'ScrapeLock Lockdown', 'scrapelock' ) . '</h1>';
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only selects a message.
+		if ( isset( $_GET['pncp_from'] ) && 'away' === $_GET['pncp_from'] ) {
+			echo '<div class="notice notice-warning"><p>' . esc_html__( 'Another plugin or the theme sent you away from wp-admin: while the site is locked your account has no administrator rights, and it keeps such accounts out. Unlock here; with the site unlocked, wp-admin opens again.', 'scrapelock' ) . '</p></div>';
+		}
+		self::render_message();
+		$until = self::unlocked_until();
+		if ( self::server_unlocked() ) {
+			echo '<p>' . esc_html__( 'SCRAPELOCK_UNLOCK is set in wp-config.php, so the lock is not applied.', 'scrapelock' ) . '</p>';
+		} elseif ( self::is_locked() ) {
+			echo '<p>' . esc_html__( 'The site is locked: plugins, themes, users, settings and content are frozen until it is unlocked with the code from your authenticator app or a recovery code.', 'scrapelock' ) . '</p>';
+			printf( '<form method="post" action="%s" class="pncp-ld-form">', esc_url( self::unlock_url() ) );
+			printf( '<input type="hidden" name="op" value="unlock">' );
+			self::nonce_field( self::ACTION );
+			echo '<p><label for="pncp-unlock-code">' . esc_html__( 'Code from the authenticator app (or a recovery code)', 'scrapelock' ) . '</label><input type="text" id="pncp-unlock-code" name="code" class="input" autocomplete="one-time-code" required></p>';
+			echo '<p><label for="pncp-unlock-minutes">' . esc_html__( 'Unlock for', 'scrapelock' ) . '</label><select id="pncp-unlock-minutes" name="minutes">';
+			foreach ( array(
+				15  => __( '15 minutes', 'scrapelock' ),
+				30  => __( '30 minutes', 'scrapelock' ),
+				60  => __( '1 hour', 'scrapelock' ),
+				120 => __( '2 hours', 'scrapelock' ),
+				0   => __( 'Until I lock it again', 'scrapelock' ),
+			) as $minutes => $label ) {
+				printf( '<option value="%d"%s>%s</option>', (int) $minutes, selected( 30, $minutes, false ), esc_html( $label ) );
+			}
+			echo '</select></p>';
+			echo '<p><label><input type="checkbox" name="others" value="1"> ' . esc_html__( 'Also sign out all other sessions of this account', 'scrapelock' ) . '</label></p>';
+			echo '<p class="submit"><input type="submit" class="button button-primary button-large" value="' . esc_attr__( 'Unlock', 'scrapelock' ) . '"></p>';
+			echo '</form>';
+		} elseif ( $until ) {
+			/* translators: %s: time */
+			echo '<p>' . esc_html( sprintf( __( 'Unlocked until %s, then it locks again by itself.', 'scrapelock' ), wp_date( (string) get_option( 'time_format' ), $until ) ) ) . '</p>';
+		} else {
+			echo '<p>' . esc_html__( 'The site is not locked.', 'scrapelock' ) . '</p>';
+		}
+		echo '<p class="pncp-unlock-links"><a href="' . esc_url( admin_url() ) . '">' . esc_html__( 'Dashboard', 'scrapelock' ) . '</a> · <a href="' . esc_url( self::page_url() ) . '">' . esc_html__( 'Lockdown page', 'scrapelock' ) . '</a></p>';
+		if ( self::is_locked() ) {
+			echo '<h2>' . esc_html__( 'Cannot use the app?', 'scrapelock' ) . '</h2>' . self::emergency_html( true ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped in emergency_html().
+		}
+		echo '</div>';
+		login_footer();
+		exit;
 	}
 
 	/**
@@ -4192,6 +4523,9 @@ final class PNCP_Lockdown {
 			. ( $owner ? '<a class="pncp-locked-btn" href="' . esc_url( self::page_url() ) . '">' . esc_html__( 'Unlock the site', 'scrapelock' ) . '</a>' : '' )
 			. '<a class="pncp-locked-link" href="' . esc_url( admin_url() ) . '">' . esc_html__( 'Back to the Dashboard', 'scrapelock' ) . '</a>'
 			. '</p>';
+		if ( $owner ) {
+			$html .= '<details class="pncp-locked-ways"><summary>' . esc_html__( 'Cannot use the app?', 'scrapelock' ) . '</summary>' . self::emergency_html() . '</details>';
+		}
 		if ( '' !== trim( wp_strip_all_tags( $detail ) ) ) {
 			$html .= '<details><summary>' . esc_html__( 'Technical detail', 'scrapelock' ) . '</summary><p>' . wp_kses_post( $detail ) . '</p></details>';
 		}
@@ -4969,6 +5303,7 @@ final class PNCP_Lockdown {
 			<h2><?php esc_html_e( 'Lost your phone?', 'scrapelock' ); ?></h2>
 			<p><?php esc_html_e( 'Type one of your recovery codes in the unlock field instead of an app code. No codes left? Add this line to wp-config.php (FTP or your hosting panel), then remove the app here and connect a new one:', 'scrapelock' ); ?></p>
 			<p><code>define( 'SCRAPELOCK_UNLOCK', true );</code></p>
+			<?php echo self::emergency_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped in emergency_html(). ?>
 		</div>
 		<?php endif; ?>
 		<?php
@@ -5151,7 +5486,8 @@ final class PNCP_Lockdown {
 	 * @param string $message Message code.
 	 */
 	private static function back( $message ) {
-		wp_safe_redirect( self::page_url( array( 'pncp_ld' => $message ) ) );
+		self::$redirecting = true;
+		wp_safe_redirect( self::$via_login ? self::unlock_url( array( 'pncp_ld' => $message ) ) : self::page_url( array( 'pncp_ld' => $message ) ) );
 		exit;
 	}
 
@@ -5364,7 +5700,7 @@ final class PNCP_Lockdown {
 				$how = '';
 			} elseif ( '' !== PNCP_Seal::beacon_path() ) {
 				/* translators: %s: folder of the lock file */
-				$how = sprintf( __( 'without the guard file, with the signed lock file in %s', 'scrapelock' ), PNCP_Seal::short_path( dirname( PNCP_Seal::beacon_path() ) ) );
+				$how = sprintf( __( 'without the guard file, with the signed lock file in %s', 'scrapelock' ), PNCP_Seal::short_path( PNCP_Seal::beacon_folder() ) );
 			} else {
 				$how = __( 'without the guard file, without any signed copy outside the database until the lock line SCRAPELOCK_LOCKED is added to wp-config.php', 'scrapelock' );
 			}

@@ -259,7 +259,8 @@ for ( $i = 0; $i < $steps; $i++ ) {
 }
 t( 'A the probe sees the queries of the page views (WordPress\'s own), and ScrapeLock\'s counters among them', $total > 0 && $counts > 0, $total . ' / ' . $counts );
 t( 'A without an object cache a known visitor\'s page views write only the counters of the limits', array() === $other, implode( ' | ', $other ) );
-t( 'A ...a few per request (the page limit, the sampled surge counter; with transients a value and its expiry each)', $counts <= 4 * $steps, (string) $counts );
+// 3.13.0: and the network limit (IPv4 /24, IPv6 /48), one counter more per page.
+t( 'A ...a few per request (the page limit, the network limit, the sampled surge counter; with transients a value and its expiry each)', $counts <= 6 * $steps, (string) $counts );
 t( 'A ...and the surge state at most once a minute', $surge <= 2, (string) $surge );
 echo "     (A: {$counts} counter writes in {$steps} page views, " . count( $io ) . " file accesses of ScrapeLock)\n";
 

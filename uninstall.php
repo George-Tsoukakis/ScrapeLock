@@ -97,6 +97,11 @@ function pncp_uninstall_site() {
 	delete_option( 'pncp_bunny_login_strict' ); // 3.9: the login lock at Bunny uses the explicit list.
 	delete_option( 'pncp_xmlrpc_use' ); // 3.9: when XML-RPC was last used for real.
 	delete_option( 'pncp_plugin_bots' ); // 3.10: the service bots of plugins the administrator stopped allowing.
+	delete_option( 'pncp_bunny_login_admin_ip' ); // 3.13.0: the exact IP of the administrator who locked wp-login.php at Bunny.
+	delete_option( 'pncp_bunny_purge' ); // 3.13.0: when the Bunny cache was last purged after a content change.
+	delete_option( 'pncp_bunny_import_on' ); // 3.13.0: when the import of Bunny's logs was turned on.
+	wp_unschedule_hook( 'pncp_bunny_purge' );
+	wp_unschedule_hook( 'pncp_refresh_bunny_edges' ); // 3.13.0: Bunny's edge list, asked for by a new edge.
 	delete_option( 'pncp_server_ips' ); // 3.11: the server's own addresses (PNCP_Server_Ips).
 	delete_option( 'pncp_server_key' ); // 3.11: the key of the site's signed requests to itself.
 	delete_option( 'pncp_plugin_bot_agents' ); // 3.11: the allowed plugin bots, for the early check.
@@ -124,50 +129,19 @@ function pncp_uninstall_site() {
 	foreach ( array( 'pncp_refresh_ip_lists', 'pncp_log_cleanup', 'pncp_log_cleanup_more', 'pncp_wm_unmark', 'pncp_edge_sync', 'pncp_integrity_official', 'pncp_integrity_resume', 'pncp_surge_mail', 'pncp_surge_mail_alert', 'pncp_defer_flush', 'pncp_background_purge', 'pncp_upgrade_files', 'pncp_crowdsec_sync', 'pncp_attack_report_weekly', 'pncp_bunny_run', 'pncp_stealth_check', 'pncp_stealth_refresh', 'pncp_stealth_restart', 'pncp_server_ips_changed', 'pncp_traffic_run', 'pncp_verify_files_expire' ) as $pncp_hook ) {
 		wp_unschedule_hook( $pncp_hook );
 	}
-	// The Lockdown guard (must-use plugin), only if it is ours.
-	$pncp_guard = PNCP_Paths::mu_plugins() . '/scrapelock-lockdown-guard.php';
-	if ( is_readable( $pncp_guard ) && false !== strpos( (string) file_get_contents( $pncp_guard, false, null, 0, 200 ), 'Plugin Name: ScrapeLock Lockdown guard' ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-		wp_delete_file( $pncp_guard );
+	// The Lockdown guard (must-use plugin), only if it is ours, with its data: 3.12.11 the folder
+	// mu-plugins/scrapelock-lockdown-data (guard.json, index.html, .htaccess and the private folder data-<hex> with
+	// snapshot.json and fails.json); the signed lock file written when the guard could not be (the private folder
+	// data-<hex> of wp-content/uploads/scrapelock-lockdown or wp-content/scrapelock-lockdown, with lock.json and
+	// fails.json); and the files of 3.12.10 and older (the guard with its data inside, fails.php, lock-<hex>.php,
+	// fails-<hex>.php, index.php, 3.4.0's scrapelock-lockdown-fails.json). Only ScrapeLock's files, whatever the keys
+	// they were made with, and the folders when they are empty then (PNCP_Seal::remove_guard()).
+	try {
+		PNCP_Seal::remove_guard();
+		PNCP_Seal::remove_beacon();
+	} catch ( Throwable $pncp_error ) {
+		unset( $pncp_error );
 	}
-	// 3.4: the copy of the wrong-code counters next to the guard (3.4.1: in its own folder; 3.4.0: a .json file).
-	$pncp_fails_dir = PNCP_Paths::mu_plugins() . '/scrapelock-lockdown-data';
-	foreach ( array( PNCP_Paths::mu_plugins() . '/scrapelock-lockdown-fails.json', $pncp_fails_dir . '/fails.php', $pncp_fails_dir . '/index.php' ) as $pncp_fails_file ) {
-		if ( file_exists( $pncp_fails_file ) ) {
-			wp_delete_file( $pncp_fails_file );
-		}
-	}
-	if ( is_dir( $pncp_fails_dir ) ) {
-		@rmdir( $pncp_fails_dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Only succeeds when empty.
-	}
-	unset( $pncp_fails_dir, $pncp_fails_file );
-	// 3.4.1: the signed lock file written when the guard could not be (wp-content/uploads/scrapelock-lockdown or
-	// wp-content/scrapelock-lockdown), only ScrapeLock's files, and the folder when it is empty then.
-	foreach ( array( WP_CONTENT_DIR . '/uploads/scrapelock-lockdown', WP_CONTENT_DIR . '/scrapelock-lockdown' ) as $pncp_dir ) {
-		if ( ! is_dir( $pncp_dir ) ) {
-			continue;
-		}
-		foreach ( array_merge( (array) glob( $pncp_dir . '/lock-*.php' ), (array) glob( $pncp_dir . '/.lock-*.tmp' ) ) as $pncp_file ) {
-			if ( is_string( $pncp_file ) && ( '.tmp' === substr( $pncp_file, -4 ) || 0 === strpos( (string) file_get_contents( $pncp_file, false, null, 0, 64 ), "<?php exit; ?>\n{\"beacon\":" ) ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-				wp_delete_file( $pncp_file );
-			}
-		}
-		// The copy of the wrong-code counters next to the lock file.
-		foreach ( (array) glob( $pncp_dir . '/fails-*.php' ) as $pncp_file ) {
-			if ( is_string( $pncp_file ) && 0 === strpos( (string) file_get_contents( $pncp_file, false, null, 0, 64 ), "<?php exit; ?>\n{\"rows\":" ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-				wp_delete_file( $pncp_file );
-			}
-		}
-		foreach ( array(
-			'index.php' => "<?php\n// Silence is golden.\n",
-			'.htaccess' => "# ScrapeLock Lockdown\n<IfModule mod_authz_core.c>\n\tRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n\tOrder allow,deny\n\tDeny from all\n</IfModule>\n",
-		) as $pncp_name => $pncp_content ) {
-			if ( is_file( $pncp_dir . '/' . $pncp_name ) && file_get_contents( $pncp_dir . '/' . $pncp_name ) === $pncp_content ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-				wp_delete_file( $pncp_dir . '/' . $pncp_name );
-			}
-		}
-		@rmdir( $pncp_dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Only succeeds when empty.
-	}
-	unset( $pncp_dir, $pncp_file, $pncp_name, $pncp_content );
 	// The lock file of the code checks (in the must-use plugins folder, or in wp-content).
 	foreach ( array( PNCP_Paths::mu_plugins(), PNCP_Paths::content() ) as $pncp_dir ) {
 		if ( file_exists( $pncp_dir . '/scrapelock-lockdown.lock' ) ) {

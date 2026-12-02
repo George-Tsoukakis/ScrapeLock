@@ -30,6 +30,12 @@ final class PNCP_Ip {
 	const BUNNY_SUM = 'pncp_ip_lists_bunny_sum';
 
 	/**
+	 * 3.13.0: the event that downloads only Bunny's edge list, asked for (at most once an hour) when a request
+	 * came through a Bunny edge that is not in the list yet.
+	 */
+	const BUNNY_REFRESH = 'pncp_refresh_bunny_edges';
+
+	/**
 	 * Per-request cache of the IP.
 	 *
 	 * @var string|null
@@ -60,6 +66,14 @@ final class PNCP_Ip {
 	private static $no_visitor_ip = false;
 
 	/**
+	 * 3.13.0: REMOTE_ADDR carries Bunny's marks (CDN-ServerId, Via: BunnyCDN) but is not in the edge list (a new
+	 * edge server, before the daily download): see unlisted_bunny_edge().
+	 *
+	 * @var bool
+	 */
+	private static $unlisted_edge = false;
+
+	/**
 	 * Per-request cache of the lists.
 	 *
 	 * @var array<string, string[]>
@@ -86,6 +100,7 @@ final class PNCP_Ip {
 	 */
 	public static function init() {
 		add_action( self::CRON, array( __CLASS__, 'refresh_lists' ), 10, 0 );
+		add_action( self::BUNNY_REFRESH, array( __CLASS__, 'refresh_bunny' ), 10, 0 ); // 3.13.0.
 		add_action( 'admin_init', array( __CLASS__, 'fetch_missing' ) ); // Also right after a settings change.
 		add_action( 'update_option_' . PNCP_OPTION, array( __CLASS__, 'forget_missing_try' ) );
 	}
@@ -608,13 +623,26 @@ final class PNCP_Ip {
 	}
 
 	/**
+	 * 3.13.0: downloads Bunny's edge list only (the event BUNNY_REFRESH).
+	 *
+	 * @return array<string, int>
+	 */
+	public static function refresh_bunny() {
+		return self::refresh_lists( array( 'bunny' ) );
+	}
+
+	/**
 	 * Downloads the lists. If a source fails, its previous value is kept.
 	 *
+	 * @param string[] $only 3.13.0: only these lists (empty = every list needed).
 	 * @return array<string, int> Number of addresses per list (0 = failed).
 	 */
-	public static function refresh_lists() {
+	public static function refresh_lists( $only = array() ) {
 		$result = array();
 		$needed = self::needed_lists();
+		if ( $only ) {
+			$needed = array_values( array_intersect( $needed, (array) $only ) ); // 3.13.0: one list only.
+		}
 
 		foreach ( self::sources() as $name => $urls ) {
 			if ( ! in_array( $name, $needed, true ) ) {
@@ -950,6 +978,65 @@ final class PNCP_Ip {
 	}
 
 	/**
+	 * 3.13.0: is REMOTE_ADDR an address with Bunny's marks (CDN-ServerId or Via: BunnyCDN) that is not in Bunny's
+	 * edge list, not private, not the server's own, not a trusted proxy, and not the visitor that Bunny's own
+	 * X-Real-IP / X-Forwarded-For name (a server that replaced REMOTE_ADDR itself)?
+	 *
+	 * @param string               $remote REMOTE_ADDR.
+	 * @param array<string, mixed> $s      Settings.
+	 * @return bool
+	 */
+	public static function unlisted_bunny_edge( $remote, $s ) {
+		if ( '' === $remote || ! self::behind_bunny() || self::is_private( $remote ) || self::is_local( $remote ) ) {
+			return false;
+		}
+		// A web server that already replaced REMOTE_ADDR with the visitor's IP (Nginx real_ip, mod_remoteip) still
+		// passes Bunny's headers on: then REMOTE_ADDR is the address X-Real-IP or X-Forwarded-For names.
+		foreach ( array( 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR' ) as $header ) {
+			if ( ! empty( $_SERVER[ $header ] ) ) {
+				foreach ( explode( ',', sanitize_text_field( wp_unslash( $_SERVER[ $header ] ) ) ) as $named ) {
+					if ( self::normalize( trim( $named ) ) === $remote ) {
+						return false;
+					}
+				}
+			}
+		}
+		return ! self::is_bunny( $remote ) && ! self::in_any( $remote, self::trusted_ranges( $s ) );
+	}
+
+	/**
+	 * 3.13.0: did this request come from an address with Bunny's marks that is not in the edge list (see
+	 * client_ip())?
+	 *
+	 * @return bool
+	 */
+	public static function from_unlisted_edge() {
+		self::client_ip();
+		return self::$unlisted_edge;
+	}
+
+	/**
+	 * 3.13.0: asks for Bunny's edge list to be downloaded again, at most once an hour, at the end of the request.
+	 */
+	private static function queue_bunny_refresh() {
+		if ( function_exists( 'add_action' ) && ! has_action( 'shutdown', array( __CLASS__, 'schedule_bunny_refresh' ) ) ) {
+			add_action( 'shutdown', array( __CLASS__, 'schedule_bunny_refresh' ) );
+		}
+	}
+
+	/**
+	 * 3.13.0: schedules the download of Bunny's edge list, at most once an hour (shutdown, see client_ip()).
+	 *
+	 * @return bool Whether it was scheduled now.
+	 */
+	public static function schedule_bunny_refresh() {
+		if ( ! function_exists( 'wp_schedule_single_event' ) || ! class_exists( 'PNCP_Log' ) || wp_next_scheduled( self::BUNNY_REFRESH ) || ! PNCP_Log::cache_add( 'pncp_bunny_edges_try', 1, HOUR_IN_SECONDS ) ) {
+			return false;
+		}
+		return (bool) wp_schedule_single_event( time() + 30, self::BUNNY_REFRESH );
+	}
+
+	/**
 	 * Is the site behind a CDN while every visitor appears with the CDN's address (the "Real visitor IP"
 	 * setting does not match)? Then limits and blocks hit the CDN itself. Judged from the current request.
 	 *
@@ -1005,6 +1092,11 @@ final class PNCP_Ip {
 		$secret_ok  = self::cdn_secret_ok( $s );
 		$cloudflare = ! empty( $s['trust_cloudflare'] ) && $secret_ok && self::in_any( $ip, self::list_of( 'cloudflare' ) );
 		$bunny      = ! empty( $s['trust_bunny'] ) && $secret_ok && self::is_bunny( $ip );
+		// 3.13.0: a new Bunny edge, not in the list yet, is trusted when the request carries the CDN secret (only
+		// this site's own pull zone sends it) and Bunny's marks. Without a secret it is not: see client_ip().
+		if ( ! $bunny && ! empty( $s['trust_bunny'] ) && $secret_ok && '' !== trim( (string) ( isset( $s['cdn_secret'] ) ? $s['cdn_secret'] : '' ) ) && self::remote_addr() === $ip && ! self::is_private( $ip ) && self::behind_bunny() ) {
+			$bunny = true;
+		}
 		switch ( $setting ) {
 			case 'cf_connecting_ip':
 				return $cloudflare;
@@ -1157,6 +1249,18 @@ final class PNCP_Ip {
 			}
 		}
 
+		// 3.13.0: the request carries Bunny's marks, but REMOTE_ADDR is not in the edge list (a new edge server,
+		// before the daily download; or anyone who writes the headers). Many visitors may share that address, so it
+		// is unreliable: still counted for the limits, but it earns no violation, no ban and no block at the CDN, and
+		// unlocks nothing (the always-allowed or private URL IPs). The marks alone never make an address trusted.
+		// The edge list is downloaded again soon (at most once an hour).
+		self::$unlisted_edge = false;
+		if ( self::$reliable && $ip === $remote && self::unlisted_bunny_edge( $remote, $s ) ) {
+			self::$reliable      = false;
+			self::$unlisted_edge = true;
+			self::queue_bunny_refresh();
+		}
+
 		$ip              = self::normalize( (string) apply_filters( 'pncp_client_ip', $ip ) );
 		self::$client_ip = $ip;
 		return self::$client_ip;
@@ -1265,6 +1369,7 @@ final class PNCP_Ip {
 		self::$reliable      = true;
 		self::$hops          = array();
 		self::$no_visitor_ip = false;
+		self::$unlisted_edge = false;
 		self::$lists         = array();
 		self::$bunny         = null;
 		self::$owners        = array();

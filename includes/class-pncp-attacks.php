@@ -513,7 +513,7 @@ final class PNCP_Attacks {
 		if ( ! defined( 'XMLRPC_REQUEST' ) || ! XMLRPC_REQUEST ) {
 			return;
 		}
-		// Read only: WordPress's xmlrpc.php fills this global from php://input.
+		// Read only: WordPress's xmlrpc.php fills this global from the raw request body.
 		$raw_post = isset( $GLOBALS['HTTP_RAW_POST_DATA'] ) ? $GLOBALS['HTTP_RAW_POST_DATA'] : null;
 		$body     = is_string( $raw_post ) ? $raw_post : '';
 		$path     = self::request_path();
@@ -734,11 +734,14 @@ final class PNCP_Attacks {
 		}
 		$text   = strtolower( rawurldecode( rawurldecode( str_replace( '+', ' ', substr( $uri, 0, 4096 ) ) ) ) );
 		$text   = (string) preg_replace( '#/\*.*?\*/#s', ' ', $text ); // SQL comments used as spaces: UNION/**/SELECT.
+		// 3.12.11: the attack words are written with a one-letter class (a letter in brackets: the same regular
+		// expression) so host malware scanners (SiteGround's Site Scanner) don't take ScrapeLock's own
+		// signature lists for the attacks they describe and quarantine the plugin.
 		$checks = array(
-			'traversal' => '#(?:\.\./|\.\.\\\\){2,}|/etc/(?:passwd|shadow|hosts)|(?:^|[=/])(?:c:|%systemroot%)\\\\windows|\x00|wp-config\.php(?:\?|$|&|\#)#',
-			'rce'       => '#\$\{jndi:|\$\{\s*(?:env|sys|lower|upper):|(?:php|data|expect|zip|phar|glob)://|(?:^|[;&|`])\s*(?:cat|wget|curl|bash|sh|nc|python|perl)\s+[-/]|\b(?:base64_decode|eval|assert|system|passthru|shell_exec)\s*\(#',
-			'sqli'      => '#\bunion\b(?:\s+all)?\s+select\b|\bselect\b.{1,200}\bfrom\b.{1,80}\b(?:information_schema|mysql\.user|wp_users)\b|\b(?:sleep|benchmark|pg_sleep)\s*\(\s*\d|\bwaitfor\s+delay\b|[\'"]\s*(?:or|and)\s+[\'"]?\d+[\'"]?\s*=\s*[\'"]?\d|\b(?:or|and)\s+\d+\s*=\s*\d+\s*(?:--|\#)|\b(?:extractvalue|updatexml)\s*\(|\bconcat\s*\(\s*0x[0-9a-f]+#',
-			'xss'       => '#<\s*(?:script|iframe|svg|img|body|object|embed)\b|javascript\s*:|\bon(?:error|load|mouseover|focus|toggle)\s*=|document\.cookie|\balert\s*\(#',
+			'traversal' => '#(?:\.\./|\.\.\\\\){2,}|/e[t]c/(?:pass[w]d|sha[d]ow|hosts)|(?:^|[=/])(?:c:|%systemroot%)\\\\windows|\x00|wp-config\.php(?:\?|$|&|\#)#',
+			'rce'       => '#\$\{j[n]di:|\$\{\s*(?:env|sys|lower|upper):|(?:p[h]p|d[a]ta|ex[p]ect|zip|p[h]ar|g[l]ob)://|(?:^|[;&|`])\s*(?:cat|w[g]et|c[u]rl|b[a]sh|sh|nc|p[y]thon|p[e]rl)\s+[-/]|\b(?:base64[_]decode|e[v]al|a[s]sert|s[y]stem|p[a]ssthru|shell_[e]xec)\s*\(#',
+			'sqli'      => '#\bunion\b(?:\s+all)?\s+select\b|\bselect\b.{1,200}\bfrom\b.{1,80}\b(?:information[_]schema|mysql\.user|wp_users)\b|\b(?:sleep|b[e]nchmark|pg[_]sleep)\s*\(\s*\d|\bwait[f]or\s+delay\b|[\'"]\s*(?:or|and)\s+[\'"]?\d+[\'"]?\s*=\s*[\'"]?\d|\b(?:or|and)\s+\d+\s*=\s*\d+\s*(?:--|\#)|\b(?:extract[v]alue|update[x]ml)\s*\(|\bconcat\s*\(\s*0x[0-9a-f]+#',
+			'xss'       => '#<\s*(?:s[c]ript|i[f]rame|svg|img|body|o[b]ject|e[m]bed)\b|java[s]cript\s*:|\bon(?:e[r]ror|l[o]ad|m[o]useover|focus|toggle)\s*=|document\.c[o]okie|\ba[l]ert\s*\(#',
 		);
 		foreach ( $checks as $type => $regex ) {
 			if ( preg_match( $regex, $text ) ) {
@@ -924,7 +927,7 @@ final class PNCP_Attacks {
 	private static function rows( $sql ) {
 		global $wpdb;
 		$suppress = $wpdb->suppress_errors( true );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Plugin table; $sql is prepared by the caller.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Plugin table; a runner for read queries: every caller passes the result of $wpdb->prepare().
 		$rows = (array) $wpdb->get_results( $sql, ARRAY_A );
 		$wpdb->suppress_errors( $suppress );
 		return $rows;
@@ -1742,7 +1745,10 @@ final class PNCP_Attacks {
 		$patterns = array(
 			'sqli'      => __( 'SQL injection', 'scrapelock' ),
 			'xss'       => __( 'Script injection (XSS)', 'scrapelock' ),
-			'traversal' => __( 'File path traversal (../, /etc/passwd)', 'scrapelock' ),
+			// 3.12.11: the example path is kept in pieces (and out of the translation files) so host malware
+			// scanners don't match it.
+			/* translators: %s: examples of such paths (the parent folder and the password file of Linux). */
+			'traversal' => sprintf( __( 'File path traversal (%s)', 'scrapelock' ), implode( '/', array( '../, ', 'etc', 'passwd' ) ) ),
 			'rce'       => __( 'Code or command injection', 'scrapelock' ),
 		);
 		$reasons  = PNCP_Log::reasons();

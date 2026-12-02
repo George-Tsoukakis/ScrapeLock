@@ -13,7 +13,7 @@
  *   B. the early mu-plugin (PNCP_Early::sync()): new: the owner of the WordPress folder, 0644 (FS_CHMOD_FILE);
  *      rewritten: its owner and mode (0640) kept;
  *   C. the Lockdown guard (PNCP_Seal::write_guard(), a lock that is open for the next hour, so it does nothing): new
- *      and rewritten as above; the lock file (beacon_put()) and its folder, index.php and .htaccess;
+ *      and rewritten as above; the lock file (beacon_put()) and its folders, index.html and .htaccess (3.12.11);
  *   D. the guard's counters (fails_file_put()) and lock file (local_lock()): created as root, handed over, 0644;
  *   E. .htaccess (PNCP_Hardening::put_htaccess()): an existing one keeps owner and mode, a new one 0644 with the
  *      folder's owner, a symlinked one is written through the link;
@@ -85,7 +85,7 @@ function leftovers( $dir, $deep = true ) {
 	$it = $deep ? new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $dir, FilesystemIterator::SKIP_DOTS ) ) : new FilesystemIterator( $dir );
 	foreach ( $it as $f ) {
 		$name = $f->getFilename();
-		if ( preg_match( '/\.tmp$|\.scrapelock-[A-Za-z0-9]{8}\.php$|\.new$|\.old$/', $name ) ) {
+		if ( preg_match( '/\.tmp$|\.tmp-[A-Za-z0-9]+$|\.scrapelock-[A-Za-z0-9]{8}\.php$|\.new$|\.old$/', $name ) ) {
 			$out[] = $f->getPathname();
 		}
 	}
@@ -308,15 +308,20 @@ if ( ! PNCP_Seal::can_write_guard() ) {
 	PNCP_Seal::remove_guard();
 	t( 'C guard: removed', ! file_exists( $guard ) );
 }
-$bdir = $fake . '/scrapelock-lockdown';
-t( 'C lock file: written', call( 'PNCP_Seal', 'beacon_put', $bdir, 'lock-test.php', "<?php exit; ?>\n{}" ) );
+// 3.12.11: lock.json in the private folder (data-<hex>), with an index.html in both folders and the .htaccess above.
+$bdir  = $fake . '/scrapelock-lockdown';
+$bpriv = PNCP_Seal::beacon_private( $bdir );
+t( 'C lock file: written', call( 'PNCP_Seal', 'beacon_put', $bdir, "{}\n" ) && "{}\n" === file_get_contents( $bpriv . '/lock.json' ) );
 same( 'C lock file: its new folder', $bdir, $base_uid, $base_gid, 0755 );
-same( 'C lock file: index.php', $bdir . '/index.php', $base_uid, $base_gid, 0644 );
+same( 'C lock file: its new private folder', $bpriv, $base_uid, $base_gid, 0755 );
+same( 'C lock file: index.html', $bdir . '/index.html', $base_uid, $base_gid, 0644 );
+same( 'C lock file: index.html of the private folder', $bpriv . '/index.html', $base_uid, $base_gid, 0644 );
 same( 'C lock file: .htaccess', $bdir . '/.htaccess', $base_uid, $base_gid, 0644 );
-same( 'C lock file: new, 0644', $bdir . '/lock-test.php', $base_uid, $base_gid, 0644 );
-chmod( $bdir . '/lock-test.php', 0600 );
-t( 'C lock file: written again', call( 'PNCP_Seal', 'beacon_put', $bdir, 'lock-test.php', "<?php exit; ?>\n{\"a\":1}" ) );
-same( 'C lock file: rewritten, owner and mode kept', $bdir . '/lock-test.php', $base_uid, $base_gid, 0600 );
+same( 'C lock file: new, 0644', $bpriv . '/lock.json', $base_uid, $base_gid, 0644 );
+chmod( $bpriv . '/lock.json', 0600 );
+t( 'C lock file: written again', call( 'PNCP_Seal', 'beacon_put', $bdir, "{\"a\":1}\n" ) );
+same( 'C lock file: rewritten, owner and mode kept', $bpriv . '/lock.json', $base_uid, $base_gid, 0600 );
+t( 'C lock file: no temporary file left', array() === leftovers( $bdir ), implode( ' ', leftovers( $bdir ) ) );
 
 /* ---------- D. the guard's counters and lock file ---------- */
 
@@ -333,8 +338,8 @@ $ok    = call(
 );
 t( 'D counters: written', $ok && is_file( $ffile ) );
 same( 'D counters: the new folder', dirname( $ffile ), $base_uid, $base_gid, fileperms( dirname( $ffile ) ) & 07777 );
-same( 'D counters: index.php', dirname( $ffile ) . '/index.php', $base_uid, $base_gid, $root ? 0644 : ( 0666 & ~umask() ) );
-same( 'D counters: fails.php', $ffile, $base_uid, $base_gid, $root ? 0644 : ( 0666 & ~umask() ) );
+same( 'D counters: index.html', dirname( $ffile ) . '/index.html', $base_uid, $base_gid, 0644 );
+same( 'D counters: fails.json', $ffile, $base_uid, $base_gid, $root ? 0644 : ( 0666 & ~umask() ) );
 PNCP_Lockdown::fails_remove();
 if ( file_exists( $lock ) ) {
 	unlink( $lock );

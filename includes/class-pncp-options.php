@@ -127,6 +127,8 @@ final class PNCP_Options {
 			'watermark_full',
 			'watermark_products',
 			'block_user_enum',
+			'block_author_archives', // 3.13.0.
+			'hotlink_originals', // 3.13.0.
 			'early_mode',
 			'feed_source_link',
 			'content_signal',
@@ -258,8 +260,8 @@ final class PNCP_Options {
 	public static function sections() {
 		return array(
 			'general' => array( 'enabled', 'scope_posts', 'scope_pages', 'scope_home', 'scope_products', 'skip_woo_pages', 'excluded_ids', 'block_selection', 'block_context_menu', 'block_shortcuts', 'block_devtools', 'block_image_drag', 'block_text_drag', 'blur_on_capture', 'blur_on_capture_scope', 'copy_mode', 'attribution_min_chars', 'print_mode', 'exempt_cap', 'show_message', 'message', 'block_framing', 'tdm_reservation', 'tdm_policy_url', 'user_mark', 'user_mark_guests', 'user_mark_opacity', 'text_trace', 'rate_limit_account', 'shared_alert', 'shared_ips', 'shared_logout' ),
-			'bots'    => array( 'monitor_mode', 'block_bots', 'block_empty_ua', 'block_fake_crawlers', 'require_browser_headers', 'block_headless', 'trap_enabled', 'probe_ban', 'block_http_libs', 'block_archivers', 'block_seo_crawlers', 'block_tech_profilers', 'block_ip_host', 'ipv6_wide', 'bot_list', 'allow_list', 'allow_ips', 'allow_ai_search', 'verify_ai_bots', 'robots_ai_block', 'content_signal', 'block_ips', 'block_referrers', 'block_user_enum', 'rate_limit', 'rate_limit_search', 'rate_limit_rest', 'rate_limit_404', 'rate_limit_sitemap', 'human_check', 'rate_limit_unverified', 'geo_db', 'countries_block', 'countries_strict', 'rate_limit_country', 'rate_limit_datacenter', 'rate_limit_cart', 'rate_limit_coupon', 'reputation', 'rate_limit_lowrep', 'rate_limit_apionly', 'crowdsec_mode', 'crowdsec_url', 'crowdsec_key', 'crowdsec_action', 'rate_limit_crowdsec', 'ban_strikes', 'ban_minutes', 'syslog_bans', 'auto_emergency', 'auto_emergency_mode', 'auto_emergency_min', 'early_mode', 'precheck', 'ip_header', 'trust_cloudflare', 'trust_bunny', 'trust_any_proxy', 'trusted_proxies', 'cdn_secret', 'cdn_only', 'login_limit', 'login_max', 'login_window', 'login_ban_minutes', 'login_user_max', 'login_user_minutes', 'login_user_email', 'login_generic_errors', 'login_slug', 'bunny_import', 'bunny_all_lines', 'bunny_flood_4xx', 'bunny_strikes', 'bunny_rate', 'bunny_login_allow' ),
-			'content' => array( 'rest_hide_content', 'hide_rest_discovery', 'graphql_hide_content', 'feed_mode', 'feed_source_link', 'list_excerpts', 'private_paths', 'private_ips', 'disable_pingback', 'hide_versions', 'hide_fingerprint', 'block_upload_php' ),
+			'bots'    => array( 'monitor_mode', 'block_bots', 'block_empty_ua', 'block_fake_crawlers', 'require_browser_headers', 'block_headless', 'trap_enabled', 'probe_ban', 'block_http_libs', 'block_archivers', 'block_seo_crawlers', 'block_tech_profilers', 'block_ip_host', 'ipv6_wide', 'bot_list', 'allow_list', 'allow_ips', 'allow_ai_search', 'verify_ai_bots', 'robots_ai_block', 'content_signal', 'block_ips', 'block_referrers', 'block_user_enum', 'block_author_archives', 'rate_limit', 'rate_limit_search', 'rate_limit_rest', 'rate_limit_404', 'rate_limit_sitemap', 'human_check', 'rate_limit_unverified', 'geo_db', 'countries_block', 'countries_strict', 'rate_limit_country', 'rate_limit_datacenter', 'rate_limit_cart', 'rate_limit_coupon', 'reputation', 'rate_limit_lowrep', 'rate_limit_apionly', 'crowdsec_mode', 'crowdsec_url', 'crowdsec_key', 'crowdsec_action', 'rate_limit_crowdsec', 'ban_strikes', 'ban_minutes', 'syslog_bans', 'auto_emergency', 'auto_emergency_mode', 'auto_emergency_min', 'early_mode', 'precheck', 'ip_header', 'trust_cloudflare', 'trust_bunny', 'trust_any_proxy', 'trusted_proxies', 'cdn_secret', 'cdn_only', 'login_limit', 'login_max', 'login_window', 'login_ban_minutes', 'login_user_max', 'login_user_minutes', 'login_user_email', 'login_generic_errors', 'login_slug', 'bunny_import', 'bunny_all_lines', 'bunny_flood_4xx', 'bunny_strikes', 'bunny_rate', 'bunny_login_allow' ),
+			'content' => array( 'rest_hide_content', 'hide_rest_discovery', 'graphql_hide_content', 'feed_mode', 'feed_source_link', 'list_excerpts', 'private_paths', 'private_ips', 'disable_pingback', 'hide_versions', 'hide_fingerprint', 'block_upload_php', 'hotlink_originals' ),
 			'images'  => array( 'watermark_enabled', 'watermark_full', 'watermark_products', 'watermark_image_id', 'watermark_opacity', 'watermark_size', 'watermark_position', 'watermark_min_width' ),
 			// Log tab: how long the log is kept, and the addresses that count as "Pages" in it (until 3.3 on the
 			// Bots and limits tab, same keys).
@@ -721,6 +723,9 @@ final class PNCP_Options {
 			// Since 2.4. New installs get them on; existing sites get the values of new_in_240() on upgrade.
 			'rate_limit_404'          => 30,
 			'block_user_enum'         => 1,
+			// 3.13.0: the author archives (/author/slug/) too, which show the slug (often the username) and the
+			// display name. Off on existing sites (some themes link them); on for new installs (install_values_31214()).
+			'block_author_archives'   => 0,
 			'block_ips'               => '',
 			'block_referrers'         => '',
 			'early_mode'              => 0,
@@ -744,13 +749,17 @@ final class PNCP_Options {
 			'hide_rest_discovery'     => 0,
 			// Since 2.9. Existing sites get the values of new_in_290() on upgrade (off).
 			'hide_versions'           => 1,
-			// Off on new sites too: excerpts change how the site looks; the /56 count could reach visitors of a
+			// Off on existing sites: excerpts change how the site looks; the /56 count could reach visitors of a
 			// mobile network that gives neighbouring phones addresses of the same /56. Both on in Emergency Mode.
+			// 3.13.0: excerpts in lists are on for new installs (install_values_31214()) and in the presets.
 			'list_excerpts'           => 0,
 			'ipv6_wide'               => 0,
 			'block_archivers'         => 0,
 			// Since 3.0. Existing sites get the value of new_in_300() on upgrade (off).
 			'block_upload_php'        => 1,
+			// 3.13.0: the hotlink rules also refuse a full-size original (no -300x200 size in its name) requested
+			// without a Referer (Nginx, Apache). Off: a person who opens an image link from an app sends none.
+			'hotlink_originals'       => 0,
 			// Starts Emergency Mode on its own during an attack (PNCP_Surge). Existing sites: off.
 			'auto_emergency'          => 1,
 			'auto_emergency_min'      => 300,
@@ -907,7 +916,22 @@ final class PNCP_Options {
 				'reputation'    => 1,
 				'ban_minutes'   => 120,
 			),
-			self::install_values_3121()
+			self::install_values_3121(),
+			self::install_values_31214()
+		);
+	}
+
+	/**
+	 * 3.13.0: the new-install defaults added in 3.13.0: lists of articles show excerpts (one request no longer
+	 * gives a scraper ten full articles), and the author archives are hidden with the usernames. Sites installed
+	 * before keep what they have (defaults(): off); an upgrade never stores these.
+	 *
+	 * @return array<string, int>
+	 */
+	public static function install_values_31214() {
+		return array(
+			'list_excerpts'         => 1,
+			'block_author_archives' => 1,
 		);
 	}
 
@@ -1025,20 +1049,21 @@ final class PNCP_Options {
 		$defaults = self::install_defaults();
 		$out      = array();
 		$sets     = array(
-			// 3.12.1: the values sites installed before 3.12.1 have (defaults()), where new installs get others.
-			'3.12.1' => array_intersect_key( self::defaults(), self::install_values_3121() ),
+			// 3.13.0 and 3.12.1: the values sites installed before them have (defaults()), where new installs get others.
+			'3.13.0' => array_intersect_key( self::defaults(), self::install_values_31214() ),
+			'3.12.1'  => array_intersect_key( self::defaults(), self::install_values_3121() ),
 			// 3.11: the values sites installed before 3.11 have (defaults()), where new installs get others.
-			'3.11'   => array_diff_key( array_intersect_key( self::defaults(), self::install_values() ), self::install_values_3121() ),
-			'3.0'    => self::new_in_300(),
-			'2.9'    => self::new_in_290(),
-			'2.6'    => self::new_in_260(),
-			'2.5'    => self::new_in_250(),
-			'2.4'    => self::new_in_240(),
+			'3.11'    => array_diff_key( array_intersect_key( self::defaults(), self::install_values() ), self::install_values_3121(), self::install_values_31214() ),
+			'3.0'     => self::new_in_300(),
+			'2.9'     => self::new_in_290(),
+			'2.6'     => self::new_in_260(),
+			'2.5'     => self::new_in_250(),
+			'2.4'     => self::new_in_240(),
 		);
 		foreach ( $sets as $since => $values ) {
 			foreach ( $values as $key => $value ) {
-				if ( isset( $out[ $key ] ) && in_array( $out[ $key ]['since'], array( '3.11', '3.12.1' ), true ) ) {
-					continue; // 3.11 or 3.12.1 is the version that changed it last.
+				if ( isset( $out[ $key ] ) && in_array( $out[ $key ]['since'], array( '3.11', '3.12.1', '3.13.0' ), true ) ) {
+					continue; // 3.11, 3.12.1 or 3.13.0 is the version that changed it last.
 				}
 				if ( isset( $defaults[ $key ] ) && (string) $defaults[ $key ] !== (string) $value ) {
 					$out[ $key ] = array(
@@ -1079,6 +1104,16 @@ final class PNCP_Options {
 	 */
 	public static function new_in_3126() {
 		return array_intersect_key( self::defaults(), array_flip( array( 'block_tech_profilers' ) ) );
+	}
+
+	/**
+	 * The settings added in 3.13.0, with the values existing sites get on upgrade: off (new installs hide the author
+	 * archives, install_values_31214()). Stored on upgrade, so an export or a settings list shows them.
+	 *
+	 * @return array<string, int>
+	 */
+	public static function new_in_31214() {
+		return array_intersect_key( self::defaults(), array_flip( array( 'block_author_archives', 'hotlink_originals' ) ) );
 	}
 
 	/**
@@ -1432,6 +1467,8 @@ final class PNCP_Options {
 					'feed_mode'               => 'excerpt',
 					'require_browser_headers' => 0,
 					'blur_on_capture'         => 0,
+					// 3.13.0: lists show excerpts (new installs have it on too, install_values_31214()).
+					'list_excerpts'           => 1,
 					'rate_limit'              => 60,
 					'rate_limit_search'       => 20,
 					'rate_limit_rest'         => 60,
@@ -1449,6 +1486,7 @@ final class PNCP_Options {
 					'require_browser_headers' => 0,
 					'blur_on_capture'         => 0,
 					'block_devtools'          => 1,
+					'list_excerpts'           => 1,
 					'rate_limit'              => 40,
 					'rate_limit_search'       => 10,
 					'rate_limit_rest'         => 30,
@@ -1466,6 +1504,7 @@ final class PNCP_Options {
 					'require_browser_headers' => 1,
 					'blur_on_capture'         => 1,
 					'block_devtools'          => 1,
+					'list_excerpts'           => 1,
 					'rate_limit'              => 30,
 					'rate_limit_search'       => 6,
 					'rate_limit_rest'         => 20,
@@ -1729,6 +1768,7 @@ final class PNCP_Options {
 			'rest_hide_content',
 			'graphql_hide_content',
 			'block_user_enum',
+			'block_author_archives', // 3.13.0: author archives and links.
 			'private_paths',
 			'private_ips',
 			// robots.txt (a CDN keeps .txt files) and the User-Agents WP Rocket must never serve from its cache.
@@ -2005,11 +2045,27 @@ final class PNCP_Options {
 
 		// 3.7: CrowdSec. The address must be http(s); the key (a LAPI bouncer key, or "user:password" for a list) is
 		// a secret like the CDN one: never shown, an empty field keeps it, the "remove" box clears it.
-		$url                   = isset( $input['crowdsec_url'] ) ? esc_url_raw( trim( (string) $input['crowdsec_url'] ), array( 'https', 'http' ) ) : '';
+		// 3.13.0: http:// only on this server or the private network (the key would cross the internet in plain
+		// text); a refused address keeps the stored one. A new host does not get the stored key: it is cleared
+		// unless a new one is entered with it (the form, an import, "wp scrapelock settings set").
+		$url        = isset( $input['crowdsec_url'] ) ? esc_url_raw( trim( (string) $input['crowdsec_url'] ), array( 'https', 'http' ) ) : '';
+		$stored_url = isset( $stored['crowdsec_url'] ) ? (string) $stored['crowdsec_url'] : '';
+		if ( '' !== $url && ! self::crowdsec_url_ok( $url ) ) {
+			$url = self::crowdsec_url_ok( $stored_url ) ? $stored_url : '';
+			if ( function_exists( 'add_settings_error' ) && self::saved_here( 'crowdsec_url', $input ) ) {
+				add_settings_error( PNCP_OPTION, 'pncp_crowdsec_http', __( 'The CrowdSec address was not saved: use https://. Plain http:// is accepted only for an address on this server or your private network (localhost, a private IP address or a local host name).', 'scrapelock' ) );
+			}
+		}
 		$clean['crowdsec_url'] = substr( (string) $url, 0, 500 );
 		$key                   = isset( $input['crowdsec_key'] ) ? trim( (string) preg_replace( '/[\x00-\x1f\x7f]/', '', (string) $input['crowdsec_key'] ) ) : '';
 		if ( '' === $key && empty( $input['crowdsec_key_clear'] ) ) {
 			$key = isset( $stored['crowdsec_key'] ) ? (string) $stored['crowdsec_key'] : '';
+			if ( '' !== $key && self::crowdsec_host_changed( $stored_url, $clean['crowdsec_url'] ) ) {
+				$key = '';
+				if ( function_exists( 'add_settings_error' ) ) {
+					add_settings_error( PNCP_OPTION, 'pncp_crowdsec_key', __( 'The CrowdSec key was cleared because the address changed: enter the key for the new address.', 'scrapelock' ), 'warning' );
+				}
+			}
 		}
 		$clean['crowdsec_key'] = substr( $key, 0, 300 );
 		if ( 'off' !== $clean['crowdsec_mode'] && '' === $clean['crowdsec_url'] ) {
@@ -2252,6 +2308,48 @@ final class PNCP_Options {
 				'warning'
 			);
 		}
+	}
+
+	/**
+	 * 3.13.0: may the CrowdSec address be saved? https://, or http:// for an address on this server or the private
+	 * network only (a loopback or private IP address, localhost, a name without a dot, .local, .internal, .lan,
+	 * .home.arpa): the bouncer key or the list's user and password would otherwise cross the internet in plain text.
+	 *
+	 * @param string $url Address.
+	 * @return bool
+	 */
+	public static function crowdsec_url_ok( $url ) {
+		$parts = wp_parse_url( (string) $url );
+		if ( ! is_array( $parts ) || empty( $parts['host'] ) || empty( $parts['scheme'] ) ) {
+			return false;
+		}
+		$scheme = strtolower( (string) $parts['scheme'] );
+		if ( 'https' === $scheme ) {
+			return true;
+		}
+		if ( 'http' !== $scheme ) {
+			return false;
+		}
+		$host = strtolower( trim( (string) $parts['host'], '[]' ) );
+		if ( false !== filter_var( $host, FILTER_VALIDATE_IP ) ) {
+			return PNCP_Ip::is_private( $host );
+		}
+		// A name: localhost, a name without a dot (a container or a host on the local network) or a local suffix.
+		return 'localhost' === $host || false === strpos( $host, '.' ) || (bool) preg_match( '/\.(?:localhost|local|internal|lan|home\.arpa)$/', $host );
+	}
+
+	/**
+	 * 3.13.0: is the CrowdSec address moving to another host? Not when there was none (the key can be saved first)
+	 * or when the address is removed.
+	 *
+	 * @param string $old The stored address.
+	 * @param string $new The new address.
+	 * @return bool
+	 */
+	public static function crowdsec_host_changed( $old, $new ) {
+		$old = strtolower( (string) wp_parse_url( (string) $old, PHP_URL_HOST ) );
+		$new = strtolower( (string) wp_parse_url( (string) $new, PHP_URL_HOST ) );
+		return '' !== $old && '' !== $new && $old !== $new;
 	}
 
 	/**

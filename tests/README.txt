@@ -346,6 +346,80 @@ ScrapeLock — δοκιμές σε πραγματικό WordPress (όχι stubs)
   t_3130_owner_static.php 3.12.10: in includes/*.php every rename(), file_put_contents() and mkdir() is followed in
                     its function by PNCP_File_Owner, the pre-cache check's own copy (a self:: method with "owner" in its
                     name, class-pncp-precheck-runtime.php) or a "// owner: <reason>" note; lists the ones that are not
+  t_31211_no_php_writes.php 3.12.11: ScrapeLock writes no PHP file a malware scanner could take for a backdoor
+                    (SiteGround's Site Scanner quarantined 3.12.10 for uploads/pncp-selftest-*.php and
+                    wp-config.scrapelock-*.php). With "No PHP in the uploads folder", the pre-cache and the early check
+                    on, every file created or renamed under WP_DIR watched (inotifywait -r, else strace -f of the
+                    test's PHP processes, and the PHP files before / after): settings saved, the hardening checks, the
+                    Site Health test in wp-admin, `wp scrapelock harden check`, both checks written, rewritten and
+                    removed: no new *.php but wp-config.php and mu-plugins/scrapelock-early.php, no temporary name with
+                    ".php"; the uploads result still sensible (here off / partial; simulated answers: bare 403 on,
+                    WordPress 404 off, Nginx 404 unknown, the same with current Nginx rules off, Apache .htaccess
+                    ignored off); the 3.12.10 wp-config.php line and mu-plugin recognised, replaced once (maybe_sync(),
+                    pncp_upgrade_files()) and removed; 3.12.10 leftovers deleted; the new lines / mu-plugin are valid,
+                    commented loaders of the plugin's own file by its full path (no variable path)
+  t_31211_lockdown_files.php 3.12.11: τα αρχεία του Κλειδώματος (Lockdown) σε πραγματικό WordPress: με τον φύλακα
+                    το μόνο .php είναι ο φύλακας, ίδιος byte προς byte με το includes/lockdown/guard.php, τα δεδομένα
+                    JSON (guard.json, data-<hex>/snapshot.json, data-<hex>/fails.json) με index.html και .htaccess,
+                    πουθενά base64 / serialize() / κρυφό ή προσωρινό αρχείο, το guard.json χωρίς τίποτα μυστικό· ο
+                    φύλακας μόνος του (άλλη διεργασία, ψεύτικο add_filter) αρνείται αλλαγμένα δεδομένα, υπογραφή ή
+                    κλειδιά, δεν κάνει τίποτα χωρίς guard.json ή με SCRAPELOCK_UNLOCK· τιμές που η JSON δεν κρατά
+                    (bytes, INF, αντικείμενα, «~pncp») ίδιες με γνήσια υπογραφή· χωρίς φύλακα lock.json / fails.json
+                    στο uploads/scrapelock-lockdown/data-<hex>/· το ξεκλείδωμα σβήνει όλα· μετάβαση από αρχεία της
+                    3.12.10 (παλιός φύλακας με base64, fails.php, lock-<hex>.php, fails-<hex>.php, index.php) στην
+                    πρώτη σελίδα του wp-admin και στο maintain_files() (WP-CLI) χωρίς ξεκλείδωμα ούτε απώλεια του
+                    αντιγράφου, και μια μετάβαση που κόβεται αφήνει τον παλιό φύλακα να δουλεύει· η απεγκατάσταση
+                    σβήνει παλιά και νέα αρχεία
+  t_31211_signatures.php 3.12.11: the shipped files (git archive HEAD) match no host malware signature (SiteGround's
+                    Site Scanner): no eval( / base64_decode + zlib / web shell names / /etc/passwd / Log4Shell /
+                    Shellshock / "2>&1" into proc_open… and no line over 2000 characters (protect.min.js/.css, still
+                    the build of their source); the attack patterns written with a letter in brackets match the same
+                    inputs as the 3.12.10 ones (injection_type() on ~150 written and 3000 generated addresses,
+                    malicious_ua(), Bunny classify() "scanner"); PNCP_Integrity writes hex (z1:…) and still reads the
+                    3.12.10 base64 + gzcompress() data; with "Block technology profilers" the Apache / Nginx rules and
+                    the pre-cache check's config.json spell no security vendor's name (PNCP_Bots::unspell()) and still
+                    match the profiler's User-Agents
+  t_31212_plugin_file.php 3.12.12: WordPress finds only scrapelock.php in the plugin folder (get_plugins() of the
+                    folder, what the "Activate Plugin" button after an upload uses): no other "Plugin Name:" header in
+                    the folder or one level down; the Lockdown guard is includes/lockdown/guard.php
+  t_31214_lockdown_access.php 3.13.0: Lockdown never locks the administrator out: after signing in while locked the
+                    Dashboard (not profile.php, which was "The site is locked"), the own profile read-only (saving
+                    refused), the Lockdown tab and the "Cannot use the app?" ways in (recovery code, SCRAPELOCK_UNLOCK,
+                    WP-CLI, the unlock screen); a stand-in plugin that sends accounts without manage_options away from
+                    wp-admin (before: no way to unlock at all) → wp-login.php?action=scrapelock-unlock, which unlocks
+                    (nonce, code, limits; administrators only, signed in only) and wp-admin opens; a password changed
+                    in the database is refused with the way in from the server; "Lost your password" for staff: an
+                    email with the ways in; guard.json without the plugin / theme lists (guard-values.json in the
+                    private folder, signed, per generation), migration of a 3.12.13 guard.json, the guard with
+                    ScrapeLock's folder gone (no filters, no PHP error)
+  t_31214_bunny.php 3.13.0: Bunny CDN μετά από έλεγχο, με ψεύτικο API (ποτέ το πραγματικό): η εξαίρεση της σελίδας
+                    σύνδεσης μόνο για το ακριβές wp-login.php?action=postpass (η παράκαμψη …&z=action=postpass
+                    μπλοκάρεται στο edge, στην καταγραφή και στο WordPress, και μέσω HTTP), sync χωρίς EdgeRules
+                    κρατά τα κλειδώματα, «|» στο Referer / User-Agent, edge εκτός λίστας (χωρίς ban, ψεύτικο σήμα
+                    χωρίς εμπιστοσύνη, με το μυστικό εμπιστοσύνη, και στον έλεγχο πριν από την cache), παραλλαγές
+                    ?… και %2e, ακριβής IP διαχειριστή, διπλές γραμμές / καθυστέρηση της εισαγωγής, Site Health,
+                    https, εξαιρέσεις του «too fast», κλείδωμα AI crawlers κατά User-Agent, Edge Rule του μυστικού,
+                    «Μόνο μέσω του CDN» στους κανόνες Nginx / Apache (nginx -t όταν υπάρχει nginx), purge μετά από
+                    αλλαγές Stealth / υδατογραφήματος
+  t_31214_security.php 3.13.0: πέντε διορθώσεις ασφαλείας. Η παλιά υπογραφή X-ScrapeLock-Self (replay από δύο
+                    διευθύνσεις μέσω HTTP) δεν περνά και δεν διδάσκει «διευθύνσεις του server»· η X-ScrapeLock-Sig περνά
+                    τα αιτήματα του site προς τον εαυτό του (wp_remote_get, HEAD, PNCP_Self_Check) και η διεύθυνση
+                    μαθαίνεται από την πλευρά που στέλνει· όχι υπογραφή σε http:// ενός https site· purge_legacy().
+                    CrowdSec: άλλος host → το κλειδί σβήνεται (import, settings set με WP_CLI, restore), http:// μόνο
+                    ιδιωτικά. Παγίδα / probe ban: <img> παλιού Safari χωρίς Sec-Fetch δεν μετράει, curl ναι. Σύνδεση:
+                    ένα email ξεκλειδώματος ανά 6 ώρες, ο σύνδεσμος μένει έγκυρος. DNS: εξαντλημένος προϋπολογισμός →
+                    Applebot με 4× το όριο, ψεύτικος 403, προϋπολογισμός πρώτα ανά /24
+  t_31214_bots.php  3.13.0: how bots are blocked: payment gateway callbacks (?wc-api=, /wc-api/, REST webhooks) never
+                    refused in WordPress, the early check, the pre-cache check and the Nginx / Apache rules, also with
+                    "Browsers only" and in Emergency Mode; a fake Googlebot / Bingbot on a cached page 403 with a fresh
+                    official list, counted without one; the Nginx geo of the official ranges (not through a proxy, 30
+                    days); browser headers that do not fit the User-Agent (the same verdict in both checks): the stricter
+                    limit, a 403 only with a data-center address; HeadlessChrome on cached pages; the network limit
+                    (IPv4 /24, IPv6 /48) with the human-check cookie and signed-in members exempt; the human check's
+                    difficulty per client (signed into the challenge), shorter cookie, cookies per network; "Always
+                    allowed" User-Agents without an address that confirms them (Meta / X / LinkedIn networks built in);
+                    excerpts in lists and hidden author archives only for new installs, the presets; the new AI names;
+                    the sliding window across a minute boundary; /author/<slug>/; full-size originals without a Referer
   t_cli.php         wp scrapelock … μέσα από το πραγματικό wp (χρειάζεται WP_CLI, αλλιώς SKIP)
   t_bunny_rules.php Edge Rules στο Bunny μέσα στα όριά του (το πολύ 5 μοτίβα ανά συνθήκη) με ψεύτικο API που δίνει
                     HTTP 400 όπως το πραγματικό: χωρισμός, κλείδωμα/Remove, rollback, Monitor only, sync, προεπισκόπηση,

@@ -559,7 +559,8 @@ t( 'S wp scrapelock stealth status: the rules\' state', 'current' === $cli['rule
 remove_filter( 'pre_http_request', $fake, 10 );
 remove_filter( 'pncp_stealth_server', $server_f );
 delete_transient( PNCP_Stealth_Status::STATUS );
-$readme = file_get_contents( PNCP_DIR . 'readme.txt' );
+// 3.12.13: the longer answers moved from the readme's FAQ to docs/user-guide.md.
+$readme = file_get_contents( PNCP_DIR . 'readme.txt' ) . file_get_contents( PNCP_DIR . 'docs/user-guide.md' );
 t( 'S readme FAQ: the Stealth rules on aaPanel (z-scrapelock-stealth.conf after scrapelock.conf, before the rewrite include)', false !== strpos( $readme, 'z-scrapelock-stealth.conf' ) && false !== strpos( $readme, 'after scrapelock.conf' ) );
 
 /* ---------- B. The page through a WP Rocket-like optimizer ---------- */

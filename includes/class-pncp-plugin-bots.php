@@ -174,7 +174,7 @@ final class PNCP_Plugin_Bots {
 		}
 		$known = array(
 			// WP Rocket: "WP-Rocket-SaaS" is the User-Agent of its SaaS (Remove Unused CSS, critical CSS / LCP
-			// optimization), from WP Rocket's servers; seen in real logs (pharmacyneeds.gr, ~480 requests in 7 days).
+			// optimization), from WP Rocket's servers; seen in real logs of a production site (~480 requests in 7 days).
 			// "WP Rocket/Preload" (also "WP Rocket/Homepage_Preload_After_Purge_Cache" and the like) is the
 			// cache preload, which WP Rocket sends from the site itself (includes/.../Preload in WP Rocket's code).
 			'wp-rocket' => array(
@@ -339,16 +339,15 @@ final class PNCP_Plugin_Bots {
 		if ( ! isset( $registry[ $id ] ) || ! PNCP_Log::ready() ) {
 			return 0;
 		}
-		$like = array();
-		$args = array( PNCP_Log::table(), gmdate( 'Y-m-d H:i:s', time() - (int) $days * DAY_IN_SECONDS ) );
-		foreach ( $registry[ $id ]['agents'] as $agent ) {
-			$like[] = 'ua LIKE %s';
+		$agents = (array) $registry[ $id ]['agents'];
+		$args   = array( PNCP_Log::table(), gmdate( 'Y-m-d H:i:s', time() - (int) $days * DAY_IN_SECONDS ) );
+		foreach ( $agents as $agent ) {
 			$args[] = '%' . $wpdb->esc_like( $agent ) . '%';
 		}
-		$args    = array_merge( $args, self::REASONS );
-		$reasons = implode( ', ', array_fill( 0, count( self::REASONS ), '%s' ) );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Admin screen; the interpolated parts hold only placeholders, one per value.
-		$n = $wpdb->get_var( $wpdb->prepare( 'SELECT SUM(hits) FROM %i WHERE created >= %s AND (' . implode( ' OR ', $like ) . ") AND reason IN ($reasons)", $args ) );
+		$args = array_merge( $args, self::REASONS );
+		// One "ua LIKE %s" per agent and one %s per reason: only placeholders are added, every value is prepared.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Admin screen.
+		$n = $wpdb->get_var( $wpdb->prepare( 'SELECT SUM(hits) FROM %i WHERE created >= %s AND (' . implode( ' OR ', array_fill( 0, count( $agents ), 'ua LIKE %s' ) ) . ') AND reason IN (' . implode( ', ', array_fill( 0, count( self::REASONS ), '%s' ) ) . ')', $args ) );
 		return (int) $n;
 	}
 

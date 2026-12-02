@@ -259,7 +259,8 @@ t( 'F Stealth off: the Redis-like note and the WP Rocket-like brand footprint st
 
 $src = (string) file_get_contents( PNCP_DIR . 'includes/class-pncp-stealth.php' );
 t( 'T "What can never be hidden" names the comments page-cache plugins add when they store the page', false !== strpos( $src, 'Comments a page-cache plugin adds when it stores the page' ) );
-$readme = (string) file_get_contents( PNCP_DIR . 'readme.txt' );
+// 3.12.13: the longer answers moved from the readme's FAQ to docs/user-guide.md.
+$readme = (string) file_get_contents( PNCP_DIR . 'readme.txt' ) . (string) file_get_contents( PNCP_DIR . 'docs/user-guide.md' );
 t( 'T the readme FAQ mentions the footer comments and script translations', false !== strpos( $readme, 'The footer comments of WP Rocket and Redis Object Cache and the file paths in script translations go too.' ) );
 
 exit( $fails ? 1 : 0 );

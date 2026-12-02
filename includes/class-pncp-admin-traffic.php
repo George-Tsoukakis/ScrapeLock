@@ -956,14 +956,15 @@ final class PNCP_Admin_Traffic {
 				$text = '';
 			}
 			$on = ! empty( $row['on'] );
+			/* translators: %s: date and time */
+			$newest = (int) $row['last_ingest'] > 0 ? sprintf( esc_html__( 'newest request %s', 'scrapelock' ), self::when( (int) $row['last_ingest'] ) ) : esc_html__( 'no data yet', 'scrapelock' );
 			printf(
 				'<li class="pncp-tr__source%1$s"><span class="pncp-tr__dot" aria-hidden="true"></span> <strong>%2$s</strong>: <span class="pncp-tr__onoff">%3$s</span>%4$s · %5$s · %6$s%7$s%8$s</li>',
 				$on ? ' is-on' : ' is-off',
 				esc_html( self::source_name( $src ) ),
 				esc_html( $on ? __( 'on', 'scrapelock' ) : __( 'off', 'scrapelock' ) ),
 				'server' === $src && '' !== (string) $row['path'] ? ' <code>' . esc_html( (string) $row['path'] ) . '</code>' : '',
-				/* translators: %s: date and time */
-				(int) $row['last_ingest'] > 0 ? sprintf( esc_html__( 'newest request %s', 'scrapelock' ), self::when( (int) $row['last_ingest'] ) ) : esc_html__( 'no data yet', 'scrapelock' ), // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- when() escapes.
+				$newest, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- when() escapes.
 				/* translators: %s: number of requests */
 				esc_html( sprintf( __( '%s today', 'scrapelock' ), self::n( (int) $row['lines_today'] ) ) ),
 				$src === $status['auto'] ? ' · <span class="pncp-badge">' . esc_html__( 'used by “Auto”', 'scrapelock' ) . '</span>' : '',
@@ -2015,9 +2016,7 @@ final class PNCP_Admin_Traffic {
 			return array();
 		}
 		$ips = array_slice( array_values( array_unique( array_map( 'strval', $ips ) ) ), 0, PNCP_Traffic_Query::MAX_LIMIT );
-		$in  = implode( ', ', array_fill( 0, count( $ips ), '%s' ) );
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Placeholders only.
-		$sql  = $wpdb->prepare( 'SELECT ip, fam, MAX(country) AS country, COUNT(*) AS n FROM %i WHERE src = %s AND ts >= %d AND ts <= %d AND ip IN (' . $in . ') GROUP BY ip, fam', array_merge( array( PNCP_Traffic::table( 'raw' ), (string) $nf['src'], (int) $nf['from'], (int) $nf['to'] ), $ips ) );
+		$sql  = $wpdb->prepare( 'SELECT ip, fam, MAX(country) AS country, COUNT(*) AS n FROM %i WHERE src = %s AND ts >= %d AND ts <= %d AND ip IN (' . implode( ', ', array_fill( 0, count( $ips ), '%s' ) ) . ') GROUP BY ip, fam', array_merge( array( PNCP_Traffic::table( 'raw' ), (string) $nf['src'], (int) $nf['from'], (int) $nf['to'] ), $ips ) );
 		$best = array();
 		$out  = array();
 		foreach ( PNCP_Traffic::rows( (string) $sql ) as $r ) {

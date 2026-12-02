@@ -78,6 +78,11 @@ final class PNCP_Login {
 	const UNLOCK_TTL = DAY_IN_SECONDS;
 
 	/**
+	 * 3.13.0: at most one unlock email per account this often, while its link still works.
+	 */
+	const UNLOCK_EMAIL_EVERY = 6 * HOUR_IN_SECONDS;
+
+	/**
 	 * The cookie of the unlock link is valid this long.
 	 */
 	const UNLOCK_COOKIE_TTL = 30 * DAY_IN_SECONDS;
@@ -890,7 +895,7 @@ final class PNCP_Login {
 			return self::$xmlrpc_users;
 		}
 		self::$xmlrpc_users = array();
-		// Read only: WordPress's xmlrpc.php fills this global from php://input.
+		// Read only: WordPress's xmlrpc.php fills this global from the raw request body.
 		$raw_post = isset( $GLOBALS['HTTP_RAW_POST_DATA'] ) ? $GLOBALS['HTTP_RAW_POST_DATA'] : null;
 		if ( ! is_string( $raw_post ) || '' === $raw_post || ! class_exists( 'IXR_Message' ) ) {
 			return self::$xmlrpc_users;
@@ -1184,7 +1189,10 @@ final class PNCP_Login {
 	}
 
 	/**
-	 * Emails the unlock link (once per pause).
+	 * Emails the unlock link (once per pause). 3.13.0: not again within UNLOCK_EMAIL_EVERY of the last one while
+	 * its link still works: someone who knows the username could pause the account every login_user_minutes and
+	 * flood its owner with emails, each new link replacing the one before (the owner's link stopped working). The
+	 * link already sent ends whichever pause is on when it is used.
 	 *
 	 * @param WP_User $user  User.
 	 * @param int     $until End of the pause.
@@ -1194,6 +1202,10 @@ final class PNCP_Login {
 		if ( ! $user instanceof WP_User || ! is_email( $user->user_email ) ) {
 			return false;
 		}
+		$meta = get_user_meta( $user->ID, self::UNLOCK_META, true );
+		if ( is_array( $meta ) && ! empty( $meta['hash'] ) && isset( $meta['sent'], $meta['until'] ) && (int) $meta['sent'] > time() - self::UNLOCK_EMAIL_EVERY && (int) $meta['until'] > time() ) {
+			return false;
+		}
 		$token = wp_generate_password( 32, false, false );
 		update_user_meta(
 			$user->ID,
@@ -1201,6 +1213,7 @@ final class PNCP_Login {
 			array(
 				'hash'  => hash_hmac( 'sha256', $token, wp_salt( 'auth' ) ),
 				'until' => time() + self::UNLOCK_TTL,
+				'sent'  => time(),
 			)
 		);
 		$url  = add_query_arg(
@@ -1220,7 +1233,19 @@ final class PNCP_Login {
 			$url
 		);
 		/* translators: %s: site name */
-		return (bool) wp_mail( $user->user_email, sprintf( __( '[%s] Sign-ins to your account are paused', 'scrapelock' ), $site ), $body );
+		$sent = (bool) wp_mail( $user->user_email, sprintf( __( '[%s] Sign-ins to your account are paused', 'scrapelock' ), $site ), $body );
+		if ( ! $sent ) {
+			// Not sent: the next pause tries again (the link stays valid until then).
+			update_user_meta(
+				$user->ID,
+				self::UNLOCK_META,
+				array(
+					'hash'  => hash_hmac( 'sha256', $token, wp_salt( 'auth' ) ),
+					'until' => time() + self::UNLOCK_TTL,
+				)
+			);
+		}
+		return $sent;
 	}
 
 	/**

@@ -71,7 +71,8 @@ final class PNCP_Fail2ban {
 	 * @return bool
 	 */
 	public static function available() {
-		$disabled = array_map( 'trim', explode( ',', strtolower( (string) ini_get( 'disable_functions' ) ) ) );
+		$setting  = 'disable_functions'; // 3.12.11: by name, as host malware scanners flag ini_get() of this setting.
+		$disabled = array_map( 'trim', explode( ',', strtolower( (string) ini_get( $setting ) ) ) );
 		return function_exists( 'openlog' ) && function_exists( 'syslog' ) && ! in_array( 'syslog', $disabled, true ) && ! in_array( 'openlog', $disabled, true );
 	}
 

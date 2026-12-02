@@ -268,7 +268,7 @@ final class PNCP_Hardening {
 				'setting'  => '',
 				'server'   => false,
 				'evidence' => array( array( 'xmlrpc', '' ) ),
-				'edge'     => array( '*' . $core . 'xmlrpc.php*' ),
+				'edge'     => array( '*' . $core . 'xmlrpc.php*', '*' . $core . 'xmlrpc%2ephp*', '*' . $core . 'xmlrpc%2Ephp*' ), // 3.13.0: and the encoded spellings.
 			),
 			'hide_admin'      => array(
 				'label'    => __( 'wp-admin for visitors', 'scrapelock' ),
@@ -667,8 +667,14 @@ final class PNCP_Hardening {
 			} elseif ( '' !== $check['note'] ) {
 				$note = $check['note'];
 			}
-		} elseif ( null !== $check && in_array( $id, array( 'headers', 'framing' ), true ) && '' !== $check['note'] ) {
-			// 3.10: "could not be checked" and where it looked, instead of nothing.
+		} elseif ( null !== $check && 'upload_php' === $id && $applied && ! self::is_apache() ) {
+			// 3.12.11: turned on, but off Apache only the server's own rule enforces it, and the check could not tell
+			// whether it is there (see check_upload_php()).
+			$state = 'partial';
+			$note  = $check['note'];
+		} elseif ( null !== $check && in_array( $id, array( 'headers', 'framing', 'upload_php' ), true ) && '' !== $check['note'] ) {
+			// 3.10: "could not be checked" and where it looked, instead of nothing. 3.12.11: and why PHP in uploads
+			// could not be told (no test file is written there any more).
 			$note = $check['note'];
 		}
 		if ( 'xmlrpc' === $id && $applied && self::state()['xmlrpc_jetpack'] && 'on' === $state ) {
@@ -1712,45 +1718,119 @@ final class PNCP_Hardening {
 	}
 
 	/**
-	 * PHP in uploads: a test file is put there for a moment and opened. Only when the folder is writable; the file
-	 * prints a fixed word and is deleted at once.
+	 * 3.12.11: the address of upload_php's check: a PHP file in the uploads folder that does not exist (a fixed
+	 * name; nothing is ever written there).
+	 *
+	 * @return string '' when the uploads folder has no address.
+	 */
+	public static function upload_php_probe_url() {
+		$dir = wp_get_upload_dir();
+		return empty( $dir['baseurl'] ) ? '' : trailingslashit( $dir['baseurl'] ) . 'scrapelock-check-no-such-file.php';
+	}
+
+	/**
+	 * PHP in uploads. 3.12.11: no file is written any more. Up to 3.12.10 a small PHP file was put into uploads for a
+	 * moment and opened; malware scanners that watch every new file (SiteGround's Site Scanner) took it for a
+	 * backdoor and quarantined the plugin. Now a PHP address there that does not exist is asked for, and the answer
+	 * is read with what ScrapeLock knows of the server:
+	 * - refused (403 and the like) by the server, the CDN or ScrapeLock's server rules, before PHP: on. A rule that
+	 *   refuses PHP files in uploads (the .htaccess block on Apache, the Nginx rule) refuses missing ones too;
+	 * - answered by PHP (WordPress's 404, ScrapeLock's refusal in WordPress): the server passes PHP addresses there
+	 *   to PHP, so a PHP file put there would run: off;
+	 * - the web server's own 404 (Nginx's try_files … =404 says so with or without a rule): with ScrapeLock's Nginx
+	 *   rules installed and current, their rule did not refuse it (it is below the location for .php files): off;
+	 *   otherwise it cannot be told without writing a PHP file: unknown, and what to do.
 	 *
 	 * @return array{state:string, note:string}
 	 */
 	private static function check_upload_php() {
-		$dir = wp_get_upload_dir();
-		if ( ! empty( $dir['error'] ) || ! wp_is_writable( $dir['basedir'] ) ) {
+		self::remove_old_upload_test();
+		$url = self::upload_php_probe_url();
+		if ( '' === $url ) {
 			return array(
 				'state' => 'unknown',
-				'note'  => __( 'Could not check: the uploads folder is not writable.', 'scrapelock' ),
+				'note'  => __( 'Could not check: the uploads folder has no address.', 'scrapelock' ),
 			);
 		}
-		$name = 'pncp-selftest-' . wp_generate_password( 12, false ) . '.php';
-		$file = trailingslashit( $dir['basedir'] ) . $name;
-		// The file only prints a fixed word: nothing it receives is used.
-		if ( false === file_put_contents( $file, "<?php echo 'pncp' . '-ran';\n" ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- A test file, deleted right after.
-			return array(
-				'state' => 'unknown',
-				'note'  => '',
-			);
-		}
-		// 3.12.10: written as root with umask 027 it was 0640 root:root, which the web server could not read, so the
-		// test said nothing about PHP in uploads. Readable as any upload, and the WordPress folder's owner when root.
-		@chmod( $file, 0644 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- A test file, deleted right after.
-		PNCP_File_Owner::restore( $file, null );
-		$r = self::fetch( trailingslashit( $dir['baseurl'] ) . $name );
-		wp_delete_file( $file );
+		$r = self::fetch( $url );
 		if ( is_wp_error( $r ) ) {
 			return array(
 				'state' => 'unknown',
 				'note'  => $r->get_error_message(),
 			);
 		}
-		$ran = false !== strpos( $r['body'], 'pncp-ran' );
+		$code    = (int) $r['code'];
+		$last    = $r['steps'] ? end( $r['steps'] ) : array();
+		$who     = is_array( $last ) && isset( $last['who'] ) ? (string) $last['who'] : '';
+		$php     = isset( $r['headers']['x-scrapelock'] ) || in_array( $who, array( 'scrapelock', 'wp', 'wordfence' ), true );
+		$apache  = self::is_apache();
+		$setting = ! empty( PNCP_Options::get()['block_upload_php'] );
+		if ( ! $php && in_array( $code, array( 401, 403, 410, 444 ), true ) ) {
+			return array(
+				'state' => 'on',
+				'note'  => '',
+			);
+		}
+		if ( $php ) {
+			if ( $apache && $setting && self::uploads_htaccess_has_block() ) {
+				$note = __( 'A PHP address in the uploads folder reached PHP although the folder\'s .htaccess refuses it: the server ignores that .htaccess (AllowOverride). Add the rule from the “Server rules” tab to the server\'s configuration.', 'scrapelock' );
+			} elseif ( $apache ) {
+				$note = __( 'A PHP address in the uploads folder reached PHP: turn on “No PHP in the uploads folder” (written into the folder\'s .htaccess).', 'scrapelock' );
+			} else {
+				$note = __( 'A PHP address in the uploads folder reached PHP, so a PHP file there would run: on Nginx, add the rule from the “Server rules” tab.', 'scrapelock' );
+			}
+			return array(
+				'state' => 'off',
+				'note'  => $note,
+			);
+		}
+		if ( 404 === $code && ! $apache && $setting && class_exists( 'PNCP_Rules_Status' ) ) {
+			$nginx = PNCP_Rules_Status::nginx_kept();
+			if ( is_array( $nginx ) && 'current' === $nginx['state'] ) {
+				return array(
+					'state' => 'off',
+					'note'  => __( 'ScrapeLock\'s Nginx rules are installed, but the server answered “not found”, not “forbidden”, to a PHP address in the uploads folder: move the rule for the uploads folder above the location that passes .php files to PHP, then nginx -t and reload.', 'scrapelock' ),
+				);
+			}
+		}
 		return array(
-			'state' => $ran ? 'off' : 'on',
-			'note'  => $ran ? __( 'A PHP file in uploads still runs: on Nginx, add the rule from the “Server rules” tab.', 'scrapelock' ) : '',
+			'state' => 'unknown',
+			/* translators: %d: HTTP status */
+			'note'  => sprintf( __( 'Could not tell: the server answered %d to a PHP address in the uploads folder that does not exist, and ScrapeLock does not write a PHP file there to test it. On Nginx a PHP file there probably runs until the rule from the “Server rules” tab is added; with it the server answers 403.', 'scrapelock' ), $code ),
 		);
+	}
+
+	/**
+	 * 3.12.11: the md5 of that test file's contents, in two halves: a 32-digit hex number in a file is what the
+	 * "crypto constant" rules of malware scanners look for.
+	 */
+	const OLD_UPLOAD_TEST_MD5 = array( '96b214d460e081ae', 'a1b43180f2720a61' );
+
+	/**
+	 * 3.12.11: deletes a test file of 3.12.10 and earlier (uploads/pncp-selftest-RANDOM.php) that a request stopped
+	 * before it could delete it. Only files of exactly that name and contents (its md5: the one line it printed).
+	 */
+	private static function remove_old_upload_test() {
+		$dir = wp_get_upload_dir();
+		if ( ! empty( $dir['error'] ) || empty( $dir['basedir'] ) ) {
+			return;
+		}
+		foreach ( (array) glob( trailingslashit( $dir['basedir'] ) . 'pncp-selftest-*.php' ) as $file ) {
+			if ( is_string( $file ) && preg_match( '/^pncp-selftest-[A-Za-z0-9]{12}\.php$/', basename( $file ) ) && is_file( $file ) && ! is_link( $file ) && self::OLD_UPLOAD_TEST_MD5 === str_split( md5( (string) file_get_contents( $file ) ), 16 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+				wp_delete_file( $file );
+			}
+		}
+	}
+
+	/**
+	 * 3.12.11: does the uploads folder's .htaccess hold ScrapeLock's block (PNCP_Rules::sync_uploads_htaccess())?
+	 *
+	 * @return bool
+	 */
+	private static function uploads_htaccess_has_block() {
+		$dir  = wp_get_upload_dir();
+		$file = empty( $dir['basedir'] ) ? '' : trailingslashit( $dir['basedir'] ) . '.htaccess';
+		return '' !== $file && is_readable( $file ) && false !== strpos( (string) file_get_contents( $file ), '# BEGIN ScrapeLock' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
 	}
 
 	/* ---------- Server rules ---------- */

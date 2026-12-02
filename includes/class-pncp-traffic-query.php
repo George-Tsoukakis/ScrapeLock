@@ -87,7 +87,7 @@ final class PNCP_Traffic_Query {
 		$from = is_numeric( $get( 'from' ) ) ? (int) $get( 'from' ) : $to - DAY_IN_SECONDS;
 		$from = max( $from, PNCP_Traffic::agg_floor() );
 		$from = min( $from, $to );
-		$src  = $get( 'src' );
+		$src  = (string) $get( 'src' ); // 3.12.11: (string), see clean_row() in PNCP_Traffic.
 		$src  = in_array( $src, PNCP_Traffic::SOURCES, true ) ? $src : PNCP_Traffic::best_source();
 
 		$status = null;
@@ -251,19 +251,6 @@ final class PNCP_Traffic_Query {
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Built from fixed SQL with placeholders only; the values are prepared here.
 		return PNCP_Traffic::rows( $wpdb->prepare( $sql, $args ) );
-	}
-
-	/**
-	 * Prepares SQL built from fixed parts with placeholders only.
-	 *
-	 * @param string            $sql  SQL.
-	 * @param array<int, mixed> $args Values.
-	 * @return string
-	 */
-	private static function sql( $sql, $args ) {
-		global $wpdb;
-		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Built from fixed SQL with placeholders only; the values are prepared here.
-		return (string) $wpdb->prepare( $sql, $args );
 	}
 
 	/**
@@ -837,7 +824,9 @@ final class PNCP_Traffic_Query {
 		$s4xx  = in_array( $column, array( 's4xx', 's404' ), true ) ? 'SUM(' . $column . ')' : '0';
 		$s5xx  = 's5xx' === $column ? 'SUM(' . $column . ')' : '0';
 		$rows  = self::q(
-			'SELECT MAX(label) AS label_key, MAX(fam) AS fam, SUM(' . $column . ') AS hits, SUM(ips) AS ips, SUM(bytes * ' . $column . ' / hits) AS bytes, ' . $s4xx . ' AS s4xx, ' . $s5xx . ' AS s5xx, SUM(misses * ' . $column . ' / hits) AS misses, MIN(first_ts) AS first, MAX(last_ts) AS last FROM %i WHERE ' . $where . ' GROUP BY k ORDER BY ' . self::order_sql( $order ) . ' LIMIT %d OFFSET %d',
+			'SELECT MAX(label) AS label_key, MAX(fam) AS fam, SUM(' . $column . ') AS hits, SUM(ips) AS ips, SUM(bytes * ' . $column . ' / hits) AS bytes, '
+			. $s4xx . ' AS s4xx, ' . $s5xx . ' AS s5xx, SUM(misses * ' . $column . ' / hits) AS misses, MIN(first_ts) AS first, MAX(last_ts) AS last FROM %i WHERE '
+			. $where . ' GROUP BY k ORDER BY ' . self::order_sql( $order ) . ' LIMIT %d OFFSET %d',
 			array_merge( $base, $cond[1], array( $limit, $offset ) )
 		);
 		$count = self::q( 'SELECT COUNT(DISTINCT k) AS n FROM %i WHERE ' . $where, array_merge( $base, $cond[1] ) );
@@ -1024,7 +1013,6 @@ final class PNCP_Traffic_Query {
 	 * @return array{rows:array<int, array<string, mixed>>, total_rows:int, available:bool}
 	 */
 	private static function raw_problems( $type, $f, $limit, $offset ) {
-		global $wpdb;
 		list( $where, $args ) = self::raw_where( $f );
 		$table                = PNCP_Traffic::table( 'raw' );
 		$cond                 = self::problem_condition( $type );
@@ -1053,7 +1041,8 @@ final class PNCP_Traffic_Query {
 		foreach ( $rows as $r ) {
 			$k              = (string) $r['k'];
 			$r['path']      = isset( $paths[ $k ] ) ? $paths[ $k ] : '';
-			$r['sample_ua'] = (string) $wpdb->get_var( self::sql( 'SELECT ua FROM %i WHERE path_hash = %s AND ' . $where . ' AND ' . $cond . ' ORDER BY ts DESC LIMIT 1', array_merge( array( $table, $k ), $args ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Prepared in sql().
+			$sample         = self::q( 'SELECT ua FROM %i WHERE path_hash = %s AND ' . $where . ' AND ' . $cond . ' ORDER BY ts DESC LIMIT 1', array_merge( array( $table, $k ), $args ) );
+			$r['sample_ua'] = isset( $sample[0]['ua'] ) ? (string) $sample[0]['ua'] : '';
 			$out[ $k ]      = self::problem_row( $r );
 		}
 		if ( $out ) {

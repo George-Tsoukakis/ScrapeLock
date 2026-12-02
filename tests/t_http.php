@@ -839,7 +839,9 @@ list( $code ) = req( $url, $hb( '198.51.100.117', 'Mozilla/5.0 (iPhone; CPU iPho
 t( 'HTTPS: παλιό Safari χωρίς Sec-Fetch: 200 (δεν ελέγχεται)', 200 === $code, (string) $code );
 list( $code ) = req( $url, $hb( '198.51.100.118', 'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.0 Safari/537.36', array( 'X-Test-HTTPS' => '1' ) ) );
 t( 'HTTPS: Chrome 80 (πριν τα client hints): 200', 200 === $code, (string) $code );
-list( $code ) = req( $url, $hb( '198.51.100.119', 'facebookexternalhit/1.1 Chrome/141.0.0.0', array( 'X-Test-HTTPS' => '1' ) ) );
+// 3.13.0: από το δίκτυο της Meta (PNCP_Bots::preview_pins()): ένα σκέτο User-Agent από άλλη διεύθυνση ελέγχεται πια
+// όπως κάθε επισκέπτης (t_31214_bots.php).
+list( $code ) = req( $url, $hb( '69.171.250.119', 'facebookexternalhit/1.1 Chrome/141.0.0.0', array( 'X-Test-HTTPS' => '1' ) ) );
 t( 'HTTPS: preview της λίστας «Πάντα επιτρεπτά»: 200', 200 === $code, (string) $code );
 list( $code ) = req( $url, $hb( '66.249.66.1', 'Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)', array( 'X-Test-HTTPS' => '1', 'X-Test-RDNS' => 'crawl-66-249-66-1.googlebot.com', 'X-Test-FDNS' => '66.249.66.1' ) ) );
 t( 'HTTPS: πραγματικό Googlebot smartphone χωρίς Sec-Fetch: 200', 200 === $code, (string) $code );
@@ -898,7 +900,7 @@ for ( $i = 0; $i < 5; $i++ ) {
 t( 'Claude-User (AI search επιτρεπτό): χωρίς το αυστηρό όριο της επαλήθευσης ανθρώπου', array( 200, 200, 200, 200, 200 ) === $c, implode( ',', $c ) );
 $c = array();
 for ( $i = 0; $i < 4; $i++ ) {
-	list( $c[] ) = req( $url, array( 'X-Test-IP' => '198.51.100.127', 'User-Agent' => 'facebookexternalhit/1.1', 'X-Test-HTTPS' => '1' ) );
+	list( $c[] ) = req( $url, array( 'X-Test-IP' => '69.171.250.127', 'User-Agent' => 'facebookexternalhit/1.1', 'X-Test-HTTPS' => '1' ) ); // 3.13.0: από το δίκτυο της Meta.
 }
 t( 'preview της λίστας «Πάντα επιτρεπτά»: χωρίς το αυστηρό όριο', ! in_array( 429, $c, true ), implode( ',', $c ) );
 $c = array();
@@ -937,7 +939,7 @@ t( 'Apache: robots / llms / tdmrep ανοιχτά και κανόνας ψεύτ
 settings( array( 'allow_ai_search' => 0 ) );
 $cf = PNCP_Rules::cloudflare();
 t( 'Cloudflare: χωρίς AI search, και οι τρεις κατηγορίες', false !== strpos( $cf['ai']['expression'], '"AI Crawler" "AI Assistant" "AI Search"' ) );
-settings( array( 'block_headless' => 0, 'block_bots' => 0 ) );
+settings( array( 'block_headless' => 0, 'block_bots' => 0, 'block_fake_crawlers' => 0 ) ); // 3.13.0: και χωρίς τις ψεύτικες μηχανές αναζήτησης (geo).
 $ng = PNCP_Rules::nginx();
 t( 'Nginx: χωρίς bots και ψεύτικους browsers, κανένα $pncp_block', false === strpos( $ng, '$pncp_block' ) && false === strpos( $ng, '$pncp_fake_browser' ) );
 settings( array( 'block_bots' => 1, 'human_check' => 0, 'rate_limit' => 0, 'verify_ai_bots' => 0 ) );

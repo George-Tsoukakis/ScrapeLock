@@ -38,9 +38,10 @@ defined( 'ABSPATH' ) || exit;
 final class PNCP_Server_Ips {
 
 	/**
-	 * Option: array{ips: string[], host: string, time: int, learned: array<string, int>, const: string}
+	 * Option: array{ips: string[], host: string, time: int, learned: array<string, int>, const: string, v: int}
 	 * (autoloaded: the early check reads it on every request). 3.12.1: "const" is a fingerprint of
-	 * SCRAPELOCK_SERVER_IPS, so a change in wp-config.php reaches the pre-cache check.
+	 * SCRAPELOCK_SERVER_IPS, so a change in wp-config.php reaches the pre-cache check. 3.13.0: "v" is
+	 * LEARNED_VERSION once the learned addresses were checked again (purge_legacy()).
 	 */
 	const OPTION = 'pncp_server_ips';
 
@@ -50,12 +51,20 @@ final class PNCP_Server_Ips {
 	const KEY_OPTION = 'pncp_server_key';
 
 	/**
-	 * The request header WordPress adds to its requests to its own address.
+	 * The request header WordPress added to its requests to its own address up to 3.12.13 ("time.hmac", 10 minutes,
+	 * for any path, any number of times). 3.13.0: no longer sent, and it teaches nothing (learn()): anyone who saw
+	 * one could send it again from many addresses within those 10 minutes and make each one of the server's.
 	 */
 	const HEADER = 'X-ScrapeLock-Self';
 
 	/**
-	 * How long a signature is valid, in seconds.
+	 * 3.13.0: version of the learned addresses ("v" of OPTION). Below 2 they may have been learned from HEADER and
+	 * are checked again once (purge_legacy()).
+	 */
+	const LEARNED_VERSION = 2;
+
+	/**
+	 * How long a signature of the old HEADER was valid, in seconds (up to 3.12.13).
 	 */
 	const WINDOW = 600;
 
@@ -149,7 +158,7 @@ final class PNCP_Server_Ips {
 	/**
 	 * The stored state, cleaned.
 	 *
-	 * @return array{ips: string[], host: string, time: int, learned: array<string, int>, const: string}
+	 * @return array{ips: string[], host: string, time: int, learned: array<string, int>, const: string, v: int}
 	 */
 	public static function stored() {
 		$raw = get_option( self::OPTION, array() );
@@ -160,6 +169,7 @@ final class PNCP_Server_Ips {
 			'time'    => isset( $raw['time'] ) ? (int) $raw['time'] : 0,
 			'learned' => array(),
 			'const'   => isset( $raw['const'] ) && is_string( $raw['const'] ) ? $raw['const'] : '',
+			'v'       => isset( $raw['v'] ) ? (int) $raw['v'] : 0,
 		);
 		foreach ( isset( $raw['ips'] ) && is_array( $raw['ips'] ) ? $raw['ips'] : array() as $ip ) {
 			$ip = PNCP_Ip::normalize( is_string( $ip ) ? $ip : '' );
@@ -372,8 +382,9 @@ final class PNCP_Server_Ips {
 	 * (client_ip(): only from a trusted proxy's header) is a public address of the server and can be trusted.
 	 * Loopback and private addresses are left to PNCP_Ip::is_local_request() (every hop must be local): a
 	 * "127.0.0.1" that came from far away is a forged one. A CDN edge standing in for its visitors is never the
-	 * server. A request signed by the site (sign()) teaches its address (learn()). 3.12.1: a request with a
-	 * valid signature of SIG_HEADER (sig_ok()) is the server's own, from any address.
+	 * server. 3.12.1: a request with a valid signature of SIG_HEADER (sig_ok()) is the server's own, from any
+	 * address. 3.13.0: the address is learned by the site's request that sent it (seen()), not here: learn()
+	 * accepts only that signature, never the old HEADER, whose replays taught any number of addresses.
 	 *
 	 * @return bool
 	 */
@@ -400,17 +411,6 @@ final class PNCP_Server_Ips {
 	}
 
 	/**
-	 * The signature of the site's requests to itself: "time.hmac".
-	 *
-	 * @param int    $time Time.
-	 * @param string $key  Key.
-	 * @return string
-	 */
-	private static function token( $time, $key ) {
-		return (int) $time . '.' . substr( hash_hmac( 'sha256', 'pncp-self|' . (int) $time, $key ), 0, 40 );
-	}
-
-	/**
 	 * The signature key ('' when there is none yet; created only by sign()).
 	 *
 	 * @param bool $create Create it when missing.
@@ -434,36 +434,16 @@ final class PNCP_Server_Ips {
 	}
 
 	/**
-	 * Does this request carry a valid signature of the site?
-	 *
-	 * @return bool
-	 */
-	public static function signed() {
-		$name = 'HTTP_' . strtoupper( str_replace( '-', '_', self::HEADER ) );
-		$sent = isset( $_SERVER[ $name ] ) ? sanitize_text_field( wp_unslash( $_SERVER[ $name ] ) ) : '';
-		if ( '' === $sent || ! preg_match( '/^(\d{9,11})\.[0-9a-f]{40}$/', $sent, $m ) ) {
-			return false;
-		}
-		$time = (int) $m[1];
-		$key  = self::key();
-		return '' !== $key && abs( time() - $time ) <= self::WINDOW && hash_equals( self::token( $time, $key ), $sent );
-	}
-
-	/**
-	 * Remembers the address of a signed request (once a day per address): it is the server's.
+	 * Remembers the address of a request the site signed: it is the server's. 3.13.0: only with a valid signature
+	 * of SIG_HEADER (bound to the host, method and path, 60 seconds, its nonce used once), never with the old
+	 * HEADER (10 minutes, any path, once per address: one seen token taught any number of addresses).
 	 *
 	 * @param string $ip The verified visitor IP.
 	 * @return bool Whether the request is signed.
 	 */
 	private static function learn( $ip ) {
-		if ( ! self::signed() ) {
-			return false;
-		}
-		// 3.12.1: each signature teaches once. Seen by someone else (a log, a proxy on the way), it could otherwise
-		// be sent again from their own address within the 10 minutes and make that address one of the server's.
-		$name = 'HTTP_' . strtoupper( str_replace( '-', '_', self::HEADER ) );
-		$sent = isset( $_SERVER[ $name ] ) ? sanitize_text_field( wp_unslash( $_SERVER[ $name ] ) ) : '';
-		if ( ! PNCP_Log::cache_add( 'pncp_sl_' . md5( $sent . '|' . $ip ), 1, 2 * self::WINDOW + 60 ) && ! isset( self::stored()['learned'][ $ip ] ) ) {
+		$check = self::sig_check();
+		if ( 'ok' !== $check['result'] || ! $check['authentic'] ) {
 			return false;
 		}
 		return self::remember( $ip );
@@ -521,15 +501,37 @@ final class PNCP_Server_Ips {
 		if ( '' === $host || ! in_array( $host, self::own_hosts(), true ) ) {
 			return $args;
 		}
-		$key = self::key( true );
-		if ( '' !== $key ) {
-			$method                              = isset( $args['method'] ) && is_string( $args['method'] ) ? $args['method'] : 'GET';
+		// 3.13.0: not over plain http on an https site, unless the caller asks for it for one request whose
+		// signature is of no use to anyone else (pncp_http_sig: PNCP_Precheck::push_web()'s fallback).
+		if ( ! self::signable( (string) $url ) && empty( $args['pncp_http_sig'] ) ) {
+			return $args;
+		}
+		$token = self::sig_token( isset( $args['method'] ) && is_string( $args['method'] ) ? $args['method'] : 'GET', (string) $url );
+		if ( '' !== $token ) {
 			$args['headers']                     = isset( $args['headers'] ) ? $args['headers'] : array();
-			$args['headers'][ self::HEADER ]     = self::token( time(), $key );
-			$args['headers'][ self::SIG_HEADER ] = self::sig_token( $method, (string) $url );
-			self::$last_sent                     = $args['headers'][ self::SIG_HEADER ];
+			$args['headers'][ self::SIG_HEADER ] = $token;
+			self::$last_sent                     = $token;
 		}
 		return $args;
+	}
+
+	/**
+	 * 3.13.0: may a request to this address of the site carry the signature? Not over plain http when the site
+	 * itself is on https: anyone on the way would read it.
+	 *
+	 * @param string $url Address.
+	 * @return bool
+	 */
+	public static function signable( $url ) {
+		if ( 'http' !== strtolower( (string) wp_parse_url( (string) $url, PHP_URL_SCHEME ) ) ) {
+			return true;
+		}
+		foreach ( array( home_url( '/' ), site_url( '/' ) ) as $address ) {
+			if ( 'https' === strtolower( (string) wp_parse_url( $address, PHP_URL_SCHEME ) ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -780,11 +782,13 @@ final class PNCP_Server_Ips {
 			if ( 0 === strcasecmp( (string) $name, self::SIG_HEADER ) ) {
 				$sig = true;
 				unset( $headers[ $name ] );
-			} elseif ( ! $own && 0 === strcasecmp( (string) $name, self::HEADER ) ) {
-				unset( $headers[ $name ] );
+			} elseif ( 0 === strcasecmp( (string) $name, self::HEADER ) ) {
+				unset( $headers[ $name ] ); // 3.13.0: the old header is no longer sent anywhere.
 			}
 		}
-		if ( $own && $sig ) {
+		// 3.13.0: a request to http:// of an https site was not signed (signable()): its redirect to https on the
+		// site's own host is, as sign() would sign a request sent there.
+		if ( $own && self::signable( (string) $location ) && ( $sig || 'https' === strtolower( (string) wp_parse_url( (string) $location, PHP_URL_SCHEME ) ) ) ) {
 			$method = is_array( $options ) && isset( $options['type'] ) && is_string( $options['type'] ) ? $options['type'] : 'GET';
 			$token  = self::sig_token( $method, (string) $location );
 			if ( '' !== $token ) {
@@ -832,6 +836,7 @@ final class PNCP_Server_Ips {
 	 * @return string[] The resolved addresses.
 	 */
 	public static function refresh() {
+		self::purge_legacy();
 		$state = self::stored();
 		$names = self::own_hosts();
 		if ( function_exists( 'gethostname' ) ) {
@@ -854,12 +859,44 @@ final class PNCP_Server_Ips {
 			'time'    => time(),
 			'learned' => $state['learned'],
 			'const'   => $const,
+			'v'       => self::LEARNED_VERSION, // purge_legacy() ran above.
 		);
 		update_option( self::OPTION, $new, true );
 		if ( $changed ) {
 			self::changed();
 		}
 		return $ips;
+	}
+
+	/**
+	 * 3.13.0: once (pncp_upgrade(), refresh()): up to 3.12.13 an address was learned from the old HEADER, which
+	 * anyone who saw one token could replay from many addresses; the stored list does not say how each address was
+	 * learned. Only those the server's own signed requests were seen leaving from in the last 24 hours
+	 * (outbound_ips(), noted by the sending side, seen()) are kept; any other address of the server is learned
+	 * again the same way at its next signed request to itself, and is meanwhile passed by its signature. From then
+	 * on an address is learned only that way, and forgotten 30 days (KEEP) after it was last seen.
+	 *
+	 * @return int How many addresses were dropped.
+	 */
+	public static function purge_legacy() {
+		$state = self::stored();
+		if ( $state['v'] >= self::LEARNED_VERSION ) {
+			return 0;
+		}
+		$keep    = array_intersect_key( $state['learned'], array_flip( self::outbound_ips() ) );
+		$dropped = count( $state['learned'] ) - count( $keep );
+		$raw     = get_option( self::OPTION, array() );
+		$raw     = is_array( $raw ) ? $raw : array();
+		if ( ! $raw && ! $dropped ) {
+			return 0; // Nothing stored yet: refresh() stores the version with the rest.
+		}
+		$raw['learned'] = $keep;
+		$raw['v']       = self::LEARNED_VERSION;
+		update_option( self::OPTION, $raw, true );
+		if ( $dropped ) {
+			self::changed_later();
+		}
+		return $dropped;
 	}
 
 	/**

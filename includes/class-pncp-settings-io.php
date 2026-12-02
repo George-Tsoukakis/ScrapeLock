@@ -172,6 +172,10 @@ final class PNCP_Settings_Io {
 				unset( $values[ $key ] );
 			}
 		}
+		// 3.13.0: the current CrowdSec key does not go to another host that an older version named.
+		if ( ! empty( $values['crowdsec_key'] ) && PNCP_Options::crowdsec_host_changed( isset( $current['crowdsec_url'] ) ? (string) $current['crowdsec_url'] : '', isset( $values['crowdsec_url'] ) ? (string) $values['crowdsec_url'] : '' ) ) {
+			$values['crowdsec_key'] = '';
+		}
 		if ( ! empty( $saved['monitor_mode'] ) && ! empty( $saved['monitor_until'] ) ) {
 			$values['monitor_mode'] = ! empty( $current['monitor_mode'] ) ? 1 : 0; // The trial: as it is now.
 		} elseif ( ! empty( $saved['monitor_mode'] ) ) {
@@ -291,7 +295,7 @@ final class PNCP_Settings_Io {
 		if ( strlen( $json ) > self::MAX_FILE ) {
 			return new WP_Error( 'pncp_import_size', __( 'The file is too large to be a ScrapeLock export.', 'scrapelock' ) );
 		}
-		$data = json_decode( preg_replace( '/^\xEF\xBB\xBF/', '', $json ), true );
+		$data = json_decode( preg_replace( "/^\u{FEFF}/", '', $json ), true );
 		if ( ! is_array( $data ) ) {
 			return new WP_Error( 'pncp_import_json', __( 'The file is not valid JSON.', 'scrapelock' ) );
 		}

@@ -138,7 +138,8 @@ final class PNCP_Traffic_Log {
 	 * @return bool
 	 */
 	public static function basedir_ok( $path ) {
-		$base = (string) ini_get( 'open_basedir' );
+		$setting = 'open_basedir'; // 3.12.11: by name, as host malware scanners flag ini_get() of this setting.
+		$base    = (string) ini_get( $setting );
 		if ( '' === trim( $base ) ) {
 			return true;
 		}

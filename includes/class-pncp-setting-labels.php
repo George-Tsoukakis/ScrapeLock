@@ -63,6 +63,8 @@ final class PNCP_Setting_Labels {
 			'block_text_drag'         => __( 'Dragging selected text to another window', 'scrapelock' ),
 			'block_upload_php'        => __( 'No PHP in the uploads folder', 'scrapelock' ),
 			'block_user_enum'         => __( 'Hide usernames from visitors', 'scrapelock' ),
+			'block_author_archives'   => __( 'Hide the author archives too (/author/name/)', 'scrapelock' ),
+			'hotlink_originals'       => __( 'Image hotlinking: refuse full-size originals requested without a Referer', 'scrapelock' ),
 			'blur_on_capture'         => __( 'Blur the page when Print Screen or a screenshot shortcut is pressed', 'scrapelock' ),
 			'blur_on_capture_scope'   => __( 'Screenshot blur applies to', 'scrapelock' ),
 			'bot_list'                => __( 'User-Agents to block (one per line, matches anywhere in the User-Agent, case-insensitive):', 'scrapelock' ),

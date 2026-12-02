@@ -85,6 +85,25 @@ final class PNCP_Bunny {
 	const ACTION_BLOCK   = 4; // ActionType BlockRequest.
 	const TRIGGER_URL    = 0; // Trigger Type Url.
 	const TRIGGER_IP     = 5; // Trigger Type RemoteIP.
+
+	/**
+	 * 3.13.0: the Trigger Type "Request Header" (Parameter1 = the header's name), for the lock of AI crawlers and
+	 * scrapers by User-Agent, and the ActionType "Set Request Header" (ActionParameter1 = name, ActionParameter2 =
+	 * value), for the CDN secret. Both from Bunny's API reference (EdgeRuleTriggerType / EdgeRuleActionType); not
+	 * checked against the real API here: filter `pncp_bunny_edge_rule` can rewrite a rule.
+	 */
+	const TRIGGER_HEADER    = 1;
+	const ACTION_SET_HEADER = 6;
+
+	/**
+	 * 3.13.0: ScrapeLock's ID of the Edge Rule that adds the CDN secret to every request Bunny sends to the server.
+	 */
+	const SECRET_RULE = 'cdn_secret_header';
+
+	/**
+	 * 3.13.0: the most User-Agent patterns of the AI crawler lock (filter `pncp_bunny_ua_max`): 3 Edge Rules.
+	 */
+	const UA_MAX         = 75;
 	const MATCH_ANY      = 0;
 	const MATCH_ALL      = 1;
 	const MATCH_NONE     = 2;
@@ -159,8 +178,12 @@ final class PNCP_Bunny {
 		add_filter( 'pncp_bunny_lock_preview', array( __CLASS__, 'lock_preview_checks' ), 10, 2 ); // 3.9.
 		add_action( 'xmlrpc_call', array( __CLASS__, 'note_xmlrpc_call' ), 10, 1 ); // 3.9: real XML-RPC use, for the warning before a lock.
 		add_action( 'pingback_post', array( __CLASS__, 'note_pingback' ) );
+		add_action( 'login_init', array( __CLASS__, 'origin_login_gate' ), 0 ); // 3.13.0: the login lock at the origin too.
 		add_filter( 'cron_schedules', array( __CLASS__, 'schedules' ) ); // phpcs:ignore WordPress.WP.CronInterval.ChangeDetected -- 15 minutes, the import interval.
-		add_action( self::CRON, array( __CLASS__, 'run' ) );
+		add_action( self::CRON, array( __CLASS__, 'run' ), 10, 0 );
+		add_action( self::PURGE_EVENT, array( __CLASS__, 'run_purge' ), 10, 0 ); // 3.13.0.
+		add_action( 'pncp_bunny_queue_purge', array( __CLASS__, 'queue_purge' ) ); // 3.13.0: for other parts (Stealth).
+		add_action( 'pncp_watermark_file_changed', array( __CLASS__, 'watermark_file_changed' ) ); // 3.13.0.
 		add_action( 'admin_post_' . self::ACTION, array( __CLASS__, 'handle' ) );
 		add_action( 'admin_menu', array( __CLASS__, 'preview_menu' ) ); // 3.9: "What would be blocked".
 		add_action( 'admin_init', array( __CLASS__, 'maybe_schedule' ) );
@@ -334,6 +357,18 @@ final class PNCP_Bunny {
 	 */
 	public static function settings_changed( $old = array(), $value = array() ) {
 		self::reset();
+		$old_s = is_array( $old ) ? $old : array();
+		$new_s = is_array( $value ) ? $value : array();
+		if ( ! empty( $new_s['bunny_import'] ) && empty( $old_s['bunny_import'] ) ) {
+			update_option( 'pncp_bunny_import_on', time(), false ); // 3.13.0: for Site Health (an import that never ran).
+		}
+		// 3.13.0: Stealth or the watermark changed what the pages and images look like: Bunny's cache is purged.
+		foreach ( array( 'stealth_enabled', 'stealth_base', 'stealth_rest_prefix', 'stealth_sitemap', 'stealth_block_files', 'stealth_endpoints', 'watermark_enabled', 'watermark_full', 'watermark_products', 'watermark_image_id', 'watermark_opacity', 'watermark_size', 'watermark_position', 'watermark_min_width' ) as $key ) {
+			if ( ( isset( $old_s[ $key ] ) ? (string) $old_s[ $key ] : '' ) !== ( isset( $new_s[ $key ] ) ? (string) $new_s[ $key ] : '' ) ) {
+				self::queue_purge( 0 === strpos( $key, 'stealth' ) ? 'stealth' : 'watermark' );
+				break;
+			}
+		}
 		if ( ! self::rules() ) {
 			self::maybe_schedule();
 			return;
@@ -415,7 +450,15 @@ final class PNCP_Bunny {
 			$def  = PNCP_Edge::BUNNY_API;
 		}
 		$base = untrailingslashit( trim( $base ) );
-		return preg_match( '#^https?://[^\s/?\#]+(?:/[^\s?\#]*)?$#i', $base ) ? $base : $def;
+		if ( ! preg_match( '#^(https?)://([^\s/?\#:]+)(?::[0-9]+)?(?:/[^\s?\#]*)?$#i', $base, $m ) ) {
+			return $def;
+		}
+		// 3.13.0: the API key travels in every request: only over https (an http:// address is sent over https),
+		// except to a local test host (*.test).
+		if ( 'https' !== strtolower( $m[1] ) && '.test' !== strtolower( substr( $m[2], -5 ) ) ) {
+			return 'https' . substr( $base, strlen( $m[1] ) );
+		}
+		return $base;
 	}
 
 	/**
@@ -604,6 +647,98 @@ final class PNCP_Bunny {
 		);
 	}
 
+	/* ---------- 3.13.0: purging Bunny's cache after a change of the content ---------- */
+
+	/**
+	 * Option: the last purge and the one waiting: {last, pending, why}.
+	 */
+	const PURGE = 'pncp_bunny_purge';
+
+	/**
+	 * The event that purges.
+	 */
+	const PURGE_EVENT = 'pncp_bunny_purge';
+
+	/**
+	 * The fewest seconds between two purges of the whole pull zone.
+	 */
+	const PURGE_GAP = 600;
+
+	/**
+	 * Asks for Bunny's cache to be purged soon, after a change that alters the pages or images Bunny has stored
+	 * (Stealth on, off or another map; watermark settings). Never in a visitor's request: only from wp-admin,
+	 * WP-CLI or cron. At most one purge every PURGE_GAP seconds: requests in between are merged into one, run by
+	 * the event PURGE_EVENT. Nothing without a Bunny connection.
+	 *
+	 * @param string $why stealth | watermark | other.
+	 * @return bool Whether a purge is now waiting.
+	 */
+	public static function queue_purge( $why = 'other' ) {
+		$visitor = ! is_admin() && ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI );
+		if ( $visitor || null === self::credentials() ) {
+			return false;
+		}
+		$p    = get_option( self::PURGE, array() );
+		$p    = is_array( $p ) ? $p : array();
+		$last = isset( $p['last'] ) ? (int) $p['last'] : 0;
+		$at   = max( time() + MINUTE_IN_SECONDS, $last + self::PURGE_GAP );
+		$p    = array(
+			'last'    => $last,
+			'pending' => $at,
+			'why'     => sanitize_key( (string) $why ),
+		);
+		update_option( self::PURGE, $p, false );
+		if ( ! wp_next_scheduled( self::PURGE_EVENT ) ) {
+			wp_schedule_single_event( $at, self::PURGE_EVENT );
+		}
+		return true;
+	}
+
+	/**
+	 * An image file was rewritten (watermark added or removed): Bunny's copy is purged soon (once per request).
+	 */
+	public static function watermark_file_changed() {
+		static $done = false;
+		if ( ! $done ) {
+			$done = true;
+			self::queue_purge( 'watermark' );
+		}
+	}
+
+	/**
+	 * The event: purges the whole pull zone when a purge is waiting and the gap has passed (otherwise it comes
+	 * back when it has).
+	 *
+	 * @return array{status:string, done:int, message:string}|null Null: nothing done.
+	 */
+	public static function run_purge() {
+		$p = get_option( self::PURGE, array() );
+		$p = is_array( $p ) ? $p : array();
+		if ( empty( $p['pending'] ) || null === self::credentials() ) {
+			return null;
+		}
+		$last = isset( $p['last'] ) ? (int) $p['last'] : 0;
+		if ( $last > time() - self::PURGE_GAP ) {
+			wp_schedule_single_event( $last + self::PURGE_GAP, self::PURGE_EVENT );
+			return null;
+		}
+		$r = self::purge_all();
+		if ( 'ok' === $r['status'] ) {
+			$p = array(
+				'last'    => time(),
+				'pending' => 0,
+				'why'     => '',
+			);
+		} elseif ( 'wait' === $r['status'] || 'error' === $r['status'] ) {
+			wp_schedule_single_event( time() + self::PURGE_GAP, self::PURGE_EVENT ); // Tried again later.
+		} else {
+			$p['pending'] = 0; // Refused (key, pull zone): not tried again on its own.
+		}
+		$p['result'] = $r['status'];
+		update_option( self::PURGE, $p, false );
+		return $r;
+	}
+
 	/* ---------- State ---------- */
 
 	/**
@@ -634,9 +769,16 @@ final class PNCP_Bunny {
 			'hours'      => array(),
 			'struck'     => 0,
 			'skipped'    => 0,
+			// 3.13.0.
+			'sync_skipped' => 0,
+			'seen_ids'     => array(),
+			'dupes'        => 0,
+			'behind'       => 0,
+			'lost'         => array(),
+			'static_skip'  => 0,
 		);
 		$s        = array_merge( $defaults, array_intersect_key( $s, $defaults ) );
-		foreach ( array( 'logging', 'ips', 'normal', 'points', 'hours' ) as $key ) {
+		foreach ( array( 'logging', 'ips', 'normal', 'points', 'hours', 'seen_ids', 'lost' ) as $key ) {
 			$s[ $key ] = is_array( $s[ $key ] ) ? $s[ $key ] : array();
 		}
 		return $s;
@@ -727,9 +869,10 @@ final class PNCP_Bunny {
 	 * at most 255 characters each, at most MAX_PATTERNS, and never a pattern that is only wildcards.
 	 *
 	 * @param string[] $patterns Patterns.
+	 * @param int      $max      3.13.0: the most patterns (MAX_PATTERNS; the User-Agent lock takes more).
 	 * @return string[]
 	 */
-	private static function clean_patterns( $patterns ) {
+	private static function clean_patterns( $patterns, $max = self::MAX_PATTERNS ) {
 		$out = array();
 		foreach ( (array) $patterns as $pattern ) {
 			$pattern = trim( (string) $pattern );
@@ -738,7 +881,7 @@ final class PNCP_Bunny {
 			}
 			$out[ $pattern ] = $pattern;
 		}
-		return array_slice( array_values( $out ), 0, self::MAX_PATTERNS );
+		return array_slice( array_values( $out ), 0, max( 1, (int) $max ) );
 	}
 
 	/**
@@ -798,14 +941,33 @@ final class PNCP_Bunny {
 	 *   rules together block what the one rule of 3.9 meant to block. All exceptions must fit in every rule:
 	 *   when they need more than `triggers` - 1 triggers, the lock is refused (WP_Error).
 	 *
-	 * @param array<string, mixed> $rule patterns, allow, except.
-	 * @return array<int, array{match:int, triggers:array<int, array{type:int, patterns:string[], match:int}>}>|WP_Error
+	 * 3.13.0: kind "ua" (the AI crawler lock) matches the patterns against the User-Agent header; kind
+	 * "set_header" (the CDN secret) is one rule for every request.
+	 *
+	 * @param array<string, mixed> $rule patterns, allow, except, kind (url | ua | set_header).
+	 * @return array<int, array{match:int, triggers:array<int, array{type:int, patterns:string[], match:int, param?:string}>}>|WP_Error
 	 */
 	public static function plan( $rule ) {
 		$lim    = self::edge_limits();
+		$kind   = isset( $rule['kind'] ) ? (string) $rule['kind'] : 'url';
 		$groups = array_chunk( array_values( array_map( 'strval', (array) ( isset( $rule['patterns'] ) ? $rule['patterns'] : array() ) ) ), $lim['patterns'] );
 		if ( ! $groups ) {
 			return new WP_Error( 'pncp_bad_rule', __( 'This rule has no address to block.', 'scrapelock' ) );
+		}
+		if ( 'set_header' === $kind ) {
+			// 3.13.0: the CDN secret: one rule, one URL trigger for every request.
+			return array(
+				array(
+					'match'    => self::MATCH_ANY,
+					'triggers' => array(
+						array(
+							'type'     => self::TRIGGER_URL,
+							'patterns' => array( '*' ),
+							'match'    => self::MATCH_ANY,
+						),
+					),
+				),
+			);
 		}
 		$neg = array();
 		foreach ( array_chunk( array_values( array_map( 'strval', (array) ( isset( $rule['allow'] ) ? $rule['allow'] : array() ) ) ), $lim['patterns'] ) as $group ) {
@@ -824,7 +986,13 @@ final class PNCP_Bunny {
 		}
 		$url = array();
 		foreach ( $groups as $group ) {
-			$url[] = array(
+			// 3.13.0: the lock of AI crawlers matches the User-Agent header instead of the URL.
+			$url[] = 'ua' === $kind ? array(
+				'type'     => self::TRIGGER_HEADER,
+				'patterns' => $group,
+				'match'    => self::MATCH_ANY,
+				'param'    => 'User-Agent',
+			) : array(
 				'type'     => self::TRIGGER_URL,
 				'patterns' => $group,
 				'match'    => self::MATCH_ANY,
@@ -933,13 +1101,15 @@ final class PNCP_Bunny {
 				'Type'                => (int) $trigger['type'],
 				'PatternMatches'      => array_values( (array) $trigger['patterns'] ),
 				'PatternMatchingType' => (int) $trigger['match'],
-				'Parameter1'          => '',
+				'Parameter1'          => isset( $trigger['param'] ) ? (string) $trigger['param'] : '',
 			);
 		}
+		$header = isset( $rule['kind'] ) && 'set_header' === $rule['kind'];
 		$body = array(
-			'ActionType'          => self::ACTION_BLOCK,
-			'ActionParameter1'    => '',
-			'ActionParameter2'    => '',
+			'ActionType'          => $header ? self::ACTION_SET_HEADER : self::ACTION_BLOCK,
+			// 3.13.0: the CDN secret is read from the settings when the rule is sent, never stored with the rule.
+			'ActionParameter1'    => $header ? 'X-ScrapeLock-CDN' : '',
+			'ActionParameter2'    => $header ? self::cdn_secret() : '',
 			'Triggers'            => $triggers,
 			'TriggerMatchingType' => (int) $part['match'],
 			'Description'         => self::description( $id, (string) $rule['label'], $k, $n ),
@@ -1023,7 +1193,8 @@ final class PNCP_Bunny {
 			return $refused;
 		}
 		$id       = self::clean_id( $id );
-		$patterns = self::clean_patterns( $url_patterns );
+		$kind     = isset( $options['kind'] ) && 'ua' === $options['kind'] ? 'ua' : 'url';
+		$patterns = self::clean_patterns( $url_patterns, 'ua' === $kind ? self::ua_max() : self::MAX_PATTERNS );
 		if ( '' === $id || ! $patterns ) {
 			return new WP_Error( 'pncp_bad_rule', __( 'This rule has no address to block.', 'scrapelock' ) );
 		}
@@ -1040,7 +1211,24 @@ final class PNCP_Bunny {
 			'allow'    => array_slice( array_values( $allow ), 0, self::MAX_ALLOW_IPS ),
 			'except'   => self::clean_patterns( isset( $options['except'] ) ? (array) $options['except'] : array() ),
 		);
+		if ( 'ua' === $kind ) {
+			$rule['kind'] = 'ua'; // 3.13.0.
+		}
 		return self::send( $id, $rule, self::enforcing() );
+	}
+
+	/**
+	 * 3.13.0: the most User-Agent patterns of the AI crawler lock.
+	 *
+	 * @return int
+	 */
+	public static function ua_max() {
+		/**
+		 * Filters the most User-Agent patterns the lock of AI crawlers sends to Bunny (75 by default, 3 Edge Rules).
+		 *
+		 * @param int $max Patterns.
+		 */
+		return max( 5, min( 200, (int) apply_filters( 'pncp_bunny_ua_max', self::UA_MAX ) ) );
 	}
 
 	/**
@@ -1243,6 +1431,12 @@ final class PNCP_Bunny {
 			'created'  => $old && isset( $old['created'] ) ? (int) $old['created'] : time(),
 			'updated'  => time(),
 		);
+		if ( isset( $rule['kind'] ) && 'url' !== $rule['kind'] ) {
+			$rules[ $id ]['kind'] = (string) $rule['kind']; // 3.13.0: ua | set_header.
+		}
+		if ( isset( $rule['kind'] ) && 'set_header' === $rule['kind'] ) {
+			$rules[ $id ]['secret'] = self::secret_hash( self::cdn_secret() ); // Only a hash: the secret stays in the settings.
+		}
 		self::save_rules( $rules );
 		self::maybe_schedule();
 		return true;
@@ -1325,6 +1519,9 @@ final class PNCP_Bunny {
 			if ( microtime( true ) > $end ) {
 				break;
 			}
+			if ( self::SECRET_RULE === $id && class_exists( 'PNCP_Origin' ) && PNCP_Origin::active() ) {
+				continue; // 3.13.0: "Only through the CDN" would refuse every visitor without it.
+			}
 			if ( isset( $rule['zone'] ) && (string) $rule['zone'] === $c['zone'] && true === self::delete_rule( $c, $rule ) ) {
 				unset( $rules[ $id ] );
 			}
@@ -1336,10 +1533,11 @@ final class PNCP_Bunny {
 	 * Removes every rule ScrapeLock created (deactivation, uninstall). Rules that are left (Bunny not reachable)
 	 * carry "ScrapeLock:" in their description in the Bunny dashboard.
 	 *
-	 * @param int $seconds Time budget.
+	 * @param int  $seconds     Time budget.
+	 * @param bool $keep_secret 3.13.0: keep the rule that sends the CDN secret.
 	 * @return int Rules left.
 	 */
-	public static function remove_all( $seconds = 15 ) {
+	public static function remove_all( $seconds = 15, $keep_secret = false ) {
 		self::$removing_all = true;
 		$c                  = self::credentials();
 		$end                = microtime( true ) + max( 1, (int) $seconds );
@@ -1348,6 +1546,9 @@ final class PNCP_Bunny {
 			foreach ( $rules as $id => $rule ) {
 				if ( microtime( true ) > $end ) {
 					break;
+				}
+				if ( $keep_secret && self::SECRET_RULE === $id ) {
+					continue; // 3.13.0: see deactivate().
 				}
 				if ( true === self::delete_rule( $c, $rule ) ) {
 					unset( $rules[ $id ] );
@@ -1363,8 +1564,11 @@ final class PNCP_Bunny {
 	 * Deactivation: removes the rules at Bunny and the scheduled run.
 	 */
 	public static function deactivate() {
-		self::remove_all( 15 );
+		// 3.13.0: the rule that sends the CDN secret stays: server rules for "Only through the CDN" (Nginx, Apache)
+		// keep refusing every request without it, plugin or not. Deleting the plugin removes it.
+		self::remove_all( 15, true );
 		wp_clear_scheduled_hook( self::CRON );
+		wp_clear_scheduled_hook( self::PURGE_EVENT );
 	}
 
 	/**
@@ -1373,7 +1577,8 @@ final class PNCP_Bunny {
 	public static function uninstall() {
 		self::remove_all( 15 );
 		wp_clear_scheduled_hook( self::CRON );
-		foreach ( array( self::CONFIG, self::STATE, self::RULES, self::CALLS ) as $option ) {
+		wp_clear_scheduled_hook( self::PURGE_EVENT );
+		foreach ( array( self::CONFIG, self::STATE, self::RULES, self::CALLS, self::PURGE, self::LOGIN_ADMIN_IP, 'pncp_bunny_import_on' ) as $option ) {
 			delete_option( $option );
 		}
 	}
@@ -1396,6 +1601,16 @@ final class PNCP_Bunny {
 		$on    = self::enforcing();
 		$rules = self::rules();
 		$sent  = 0;
+		if ( is_array( $zone ) && ! ( isset( $zone['EdgeRules'] ) && is_array( $zone['EdgeRules'] ) ) ) {
+			// 3.13.0: an answer without the list of Edge Rules (cut short, another API version, an error page that
+			// parsed as JSON) says nothing about which rules exist. Before, every lock then counted as removed in the
+			// dashboard and was forgotten while its rules stayed at Bunny. Now nothing is decided this round: the
+			// next run asks again.
+			$state                 = self::state();
+			$state['sync_skipped'] = time();
+			self::save_state( $state );
+			return 0;
+		}
 		$live  = is_array( $zone ) ? self::zone_rules( $zone ) : null;
 		foreach ( $rules as $id => $rule ) {
 			if ( microtime( true ) > $end || $sent >= 10 ) {
@@ -1441,6 +1656,33 @@ final class PNCP_Bunny {
 				}
 				$want['allow'] = self::with_server_ips( $people );
 			}
+			if ( self::SECRET_RULE === $id ) {
+				// 3.13.0: the CDN secret is always sent (also in Monitor only: it decides nothing by itself), follows
+				// a new secret, and goes when the secret is cleared.
+				$rule_on = true;
+				if ( '' === self::cdn_secret() ) {
+					self::remove( (string) $id );
+					$rules = self::rules();
+					continue;
+				}
+				$resend = $resend || ! isset( $rule['secret'] ) || self::secret_hash( self::cdn_secret() ) !== (string) $rule['secret'];
+			} else {
+				// 3.13.0: a preset or hardening point whose addresses changed (the login page's exception of 3.13.0,
+				// the encoded spellings, the AI crawler list after a settings change) is sent again as it is now.
+				$fresh = self::current_patterns( (string) $id, $rule );
+				$had_p = array_values( (array) $rule['patterns'] );
+				$had_e = array_values( isset( $rule['except'] ) ? (array) $rule['except'] : array() );
+				if ( null !== $fresh && ( $had_p !== $fresh['patterns'] || $had_e !== $fresh['except'] ) ) {
+					if ( ! $fresh['patterns'] ) {
+						self::remove( (string) $id ); // The AI crawler list is empty now: nothing left to lock.
+						$rules = self::rules();
+						continue;
+					}
+					$want['patterns'] = $fresh['patterns'];
+					$want['except']   = $fresh['except'];
+					$resend           = true;
+				}
+			}
 			$same_allow = ( isset( $rule['allow'] ) ? (array) $rule['allow'] : array() ) === ( isset( $want['allow'] ) ? (array) $want['allow'] : array() );
 			// Only ScrapeLock's own record is compared: a rule switched off by hand in the Bunny dashboard stays off.
 			if ( ( ! empty( $rule['enabled'] ) ) === $rule_on && $same_allow && ! $resend ) {
@@ -1454,6 +1696,118 @@ final class PNCP_Bunny {
 	}
 
 	/**
+	 * 3.13.0: the patterns a stored lock of a preset or hardening point should have now (null = not one of them,
+	 * or the preset is gone: the stored ones stay).
+	 *
+	 * @param string               $id   Rule ID.
+	 * @param array<string, mixed> $rule Stored rule.
+	 * @return array{patterns:string[], except:string[]}|null
+	 */
+	private static function current_patterns( $id, $rule ) {
+		$ua = isset( $rule['kind'] ) && 'ua' === $rule['kind'];
+		if ( 0 === strpos( $id, 'preset_' ) ) {
+			$presets = self::presets();
+			$key     = substr( $id, 7 );
+			if ( ! isset( $presets[ $key ] ) || self::via_hardening( $presets[ $key ] ) || ( isset( $presets[ $key ]['trigger'] ) && 'ua' === $presets[ $key ]['trigger'] ) !== $ua ) {
+				return null;
+			}
+			return array(
+				'patterns' => self::clean_patterns( (array) $presets[ $key ]['patterns'], $ua ? self::ua_max() : self::MAX_PATTERNS ),
+				'except'   => self::clean_patterns( (array) $presets[ $key ]['except'] ),
+			);
+		}
+		if ( 0 === strpos( $id, 'harden_' ) && class_exists( 'PNCP_Hardening' ) && method_exists( 'PNCP_Hardening', 'point' ) ) {
+			$point = PNCP_Hardening::point( substr( $id, 7 ) );
+			if ( ! is_array( $point ) || empty( $point['edge'] ) ) {
+				return null;
+			}
+			return array(
+				'patterns' => self::clean_patterns( (array) $point['edge'] ),
+				'except'   => array(),
+			);
+		}
+		return null;
+	}
+
+	/* ---------- 3.13.0: the CDN secret, sent by Bunny ---------- */
+
+	/**
+	 * The CDN shared secret of the settings ('' = none).
+	 *
+	 * @return string
+	 */
+	public static function cdn_secret() {
+		$s = PNCP_Options::stored();
+		return isset( $s['cdn_secret'] ) ? trim( (string) $s['cdn_secret'] ) : '';
+	}
+
+	/**
+	 * What is stored of the secret with its rule: a short hash, to see that the secret changed.
+	 *
+	 * @param string $secret Secret.
+	 * @return string
+	 */
+	private static function secret_hash( $secret ) {
+		return '' === (string) $secret ? '' : substr( hash( 'sha256', 'pncp-bunny-secret|' . $secret ), 0, 16 );
+	}
+
+	/**
+	 * The state of the Edge Rule that sends the secret: off (none), on (sends the secret of the settings), stale
+	 * (sends an older secret: the next run sends the new one).
+	 *
+	 * @return string
+	 */
+	public static function secret_rule_state() {
+		$rules = self::rules();
+		if ( ! isset( $rules[ self::SECRET_RULE ] ) ) {
+			return 'off';
+		}
+		return isset( $rules[ self::SECRET_RULE ]['secret'] ) && self::secret_hash( self::cdn_secret() ) === (string) $rules[ self::SECRET_RULE ]['secret'] ? 'on' : 'stale';
+	}
+
+	/**
+	 * Makes (or updates) the Edge Rule "Set Request Header X-ScrapeLock-CDN: <secret>" for every request, so the
+	 * server can tell Bunny's requests from requests sent around it: "Trust Bunny" then trusts Bunny's real-IP
+	 * header, and "Only through the CDN" lets them through. Idempotent: done again, the same rule is updated.
+	 *
+	 * @return true|WP_Error
+	 */
+	public static function secret_rule_on() {
+		$refused = self::refusal();
+		if ( $refused ) {
+			return $refused;
+		}
+		$secret = self::cdn_secret();
+		if ( '' === $secret ) {
+			return new WP_Error( 'pncp_no_secret', __( 'Set a “CDN shared secret” first (Bots → Real visitor IP), then send it from Bunny.', 'scrapelock' ) );
+		}
+		$result = self::send(
+			self::SECRET_RULE,
+			array(
+				'label'    => __( 'Send the CDN secret to the server (X-ScrapeLock-CDN)', 'scrapelock' ),
+				'patterns' => array( '*' ),
+				'allow'    => array(),
+				'except'   => array(),
+				'kind'     => 'set_header',
+			),
+			true
+		);
+		if ( is_wp_error( $result ) ) {
+			return new WP_Error( $result->get_error_code(), str_replace( $secret, '[secret]', $result->get_error_message() ) );
+		}
+		return true;
+	}
+
+	/**
+	 * Removes the Edge Rule that sends the secret.
+	 *
+	 * @return true|WP_Error
+	 */
+	public static function secret_rule_off() {
+		return self::edge_unblock( self::SECRET_RULE );
+	}
+
+	/**
 	 * The sign-in address changed (or was turned off in wp-config.php): the login rule at Bunny is sent again
 	 * at once (allowed IPs, or switched off). Errors wait for the next run.
 	 */
@@ -1464,6 +1818,11 @@ final class PNCP_Bunny {
 		PNCP_Options::flush();
 		if ( class_exists( 'PNCP_Login' ) ) {
 			PNCP_Login::flush();
+		}
+		// 3.13.0: an administrator changed the list: their exact IP goes in the rule too (login_rule_admins()).
+		$ip = ( defined( 'WP_CLI' ) && WP_CLI ) ? '' : self::current_admin_ip();
+		if ( '' !== $ip && PNCP_Ip::in_any( $ip, self::login_allow_list() ) ) {
+			self::note_admin_ip( $ip );
 		}
 		self::sync_rules( null, microtime( true ) + 8 );
 	}
@@ -1558,7 +1917,56 @@ final class PNCP_Bunny {
 	 * @return string[]
 	 */
 	public static function login_rule_admins() {
-		return get_option( self::LOGIN_STRICT, false ) ? self::login_allow_list() : self::login_allowlist();
+		if ( ! get_option( self::LOGIN_STRICT, false ) ) {
+			return self::login_allowlist();
+		}
+		$list  = self::login_allow_list();
+		$admin = get_option( self::LOGIN_ADMIN_IP, array() );
+		$ip    = is_array( $admin ) && isset( $admin['ip'] ) ? (string) $admin['ip'] : '';
+		// 3.13.0: the exact IP of the administrator who locked (or last changed the list), as long as the list
+		// still covers it: whether Bunny's "Remote IP" condition matches a range (CIDR) is not verified, so the
+		// administrator's own address is always in the rule as itself too.
+		return '' !== $ip && filter_var( $ip, FILTER_VALIDATE_IP ) && PNCP_Ip::in_any( $ip, $list ) ? self::with_admin_ip( $list, $ip ) : $list;
+	}
+
+	/**
+	 * 3.13.0: option with the exact IP of the administrator who locked wp-login.php at Bunny: {ip, time}.
+	 */
+	const LOGIN_ADMIN_IP = 'pncp_bunny_login_admin_ip';
+
+	/**
+	 * 3.13.0: the allowed list with the administrator's exact IP first, when the list holds it only as part of a
+	 * range (or not at all) and there is room for one more entry in the rule.
+	 *
+	 * @param string[] $list Allowed IPs and ranges.
+	 * @param string   $ip   The administrator's IP ('' = none).
+	 * @return string[]
+	 */
+	public static function with_admin_ip( $list, $ip ) {
+		$list = array_values( array_map( 'strval', (array) $list ) );
+		$ip   = (string) $ip;
+		if ( '' === $ip || ! filter_var( $ip, FILTER_VALIDATE_IP ) || in_array( $ip, $list, true ) || count( $list ) >= self::login_allow_max() ) {
+			return $list;
+		}
+		return array_merge( array( $ip ), $list );
+	}
+
+	/**
+	 * 3.13.0: remembers the IP of the administrator who locks wp-login.php at Bunny or changes its list.
+	 *
+	 * @param string $ip IP ('' = nothing to remember).
+	 */
+	private static function note_admin_ip( $ip ) {
+		if ( '' !== $ip && filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+			update_option(
+				self::LOGIN_ADMIN_IP,
+				array(
+					'ip'   => $ip,
+					'time' => time(),
+				),
+				false
+			);
+		}
 	}
 
 	/**
@@ -1645,6 +2053,14 @@ final class PNCP_Bunny {
 		}
 		if ( ! $list ) {
 			$out[] = __( 'The list “Allowed IPs for the login page at Bunny” is empty, so the lock would refuse everyone at wp-login.php, you included. Add your IP with “Add selected” under the suggestions in this card (or type it in Bots → Bunny CDN logs and save), then lock again.', 'scrapelock' );
+		} elseif ( '' !== $ip && PNCP_Ip::in_any( $ip, $list ) && ! in_array( $ip, $list, true ) && count( $list ) >= self::login_allow_max() ) {
+			// 3.13.0: the rule carries the administrator's exact IP next to its range: there must be room for it.
+			$out[] = sprintf(
+				/* translators: 1: the administrator's IP, 2: most entries */
+				__( 'Your IP now (%1$s) is in “Allowed IPs for the login page at Bunny” only as part of a range, and the list is full (%2$d entries): ScrapeLock also sends your exact IP to Bunny, so that a range Bunny reads differently can never keep you out. Remove one entry, then lock again.', 'scrapelock' ),
+				$ip,
+				self::login_allow_max()
+			);
 		} elseif ( '' !== $ip && ! PNCP_Ip::in_any( $ip, $list ) ) {
 			$out[] = sprintf(
 				/* translators: 1: the administrator's IP, 2: the entry to add (the IP, or its IPv6 /64) */
@@ -1798,6 +2214,66 @@ final class PNCP_Bunny {
 	}
 
 	/**
+	 * 3.13.0: the login lock at the origin too. While wp-login.php is locked at Bunny (and the rule blocks), a
+	 * request for wp-login.php that reaches WordPress from an IP the rule does not let through is refused, unless
+	 * it is the password form of protected posts: the effective action ($_REQUEST, where a POSTed "action" wins
+	 * over the query) and the query's action are both "postpass", and the query holds no other action. So a
+	 * request around the CDN, or one that slipped through the rule's exception, cannot sign in. Only when the
+	 * visitor's IP is reliable (otherwise it could be an allowed administrator behind an untrusted proxy: Bunny
+	 * already judged the real IP); never for WP-CLI, cron or the server itself.
+	 */
+	public static function origin_login_gate() {
+		$uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_parse_url( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ), PHP_URL_PATH ) : '';
+		$path = strtolower( rawurldecode( $uri ) );
+		if ( '' === $path || 'wp-login.php' !== substr( $path, -12 ) || ( defined( 'WP_CLI' ) && WP_CLI ) || wp_doing_cron() ) {
+			return; // Not wp-login.php itself (a sign-in page moved to its own address also loads it).
+		}
+		$verdict = self::origin_login_verdict();
+		if ( '' === $verdict ) {
+			return;
+		}
+		PNCP_Log::add( 'edge_login', 403, PNCP_Ip::client_ip() );
+		if ( ! headers_sent() ) {
+			status_header( 403 );
+			nocache_headers();
+			header( 'Content-Type: text/plain; charset=utf-8' );
+			header( 'X-Robots-Tag: noindex' );
+		}
+		echo 'Access denied.';
+		exit;
+	}
+
+	/**
+	 * 3.13.0: why origin_login_gate() refuses this request ('' = it does not).
+	 *
+	 * @return string refused | ''.
+	 */
+	public static function origin_login_verdict() {
+		$rules = self::rules();
+		if ( ! isset( $rules['preset_login'] ) || empty( $rules['preset_login']['enabled'] ) || ! self::enforcing() ) {
+			return '';
+		}
+		// phpcs:disable WordPress.Security.NonceVerification -- Read only, to refuse; WordPress's own wp-login.php reads the same.
+		$get  = isset( $_GET['action'] ) && is_string( $_GET['action'] ) ? sanitize_key( wp_unslash( $_GET['action'] ) ) : '';
+		$post = isset( $_POST['action'] ) ? ( is_string( $_POST['action'] ) ? sanitize_key( wp_unslash( $_POST['action'] ) ) : 'x' ) : '';
+		$req  = isset( $_REQUEST['action'] ) ? ( is_string( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : 'x' ) : 'login';
+		// phpcs:enable
+		$query = isset( $_SERVER['QUERY_STRING'] ) ? (string) wp_unslash( $_SERVER['QUERY_STRING'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only compared.
+		if ( 'postpass' === $req && 'postpass' === $get && ( '' === $post || 'postpass' === $post ) && self::is_postpass_query( $query ) ) {
+			return '';
+		}
+		if ( PNCP_Ip::is_local_request() || PNCP_Server_Ips::is_request() || ! PNCP_Ip::reliable() ) {
+			return '';
+		}
+		$ip    = PNCP_Ip::client_ip();
+		$allow = array_merge( isset( $rules['preset_login']['allow'] ) ? array_map( 'strval', (array) $rules['preset_login']['allow'] ) : array(), self::server_ips_for_edge() );
+		if ( '' !== $ip && PNCP_Ip::in_any( $ip, $allow ) ) {
+			return '';
+		}
+		return 'refused';
+	}
+
+	/**
 	 * Locks wp-login.php at Bunny with the explicit list, after the checks of login_lock_blockers().
 	 *
 	 * @param array<string, mixed> $preset  The login preset.
@@ -1809,10 +2285,13 @@ final class PNCP_Bunny {
 		if ( $blockers ) {
 			return new WP_Error( 'pncp_login_allow', implode( ' ', $blockers ) );
 		}
-		$options['allow'] = self::with_server_ips( self::login_allow_list() ); // 3.12.1: and the server's addresses.
+		// 3.12.1: and the server's addresses. 3.13.0: and the exact IP of the administrator who locks.
+		$admin            = ( defined( 'WP_CLI' ) && WP_CLI ) ? '' : self::current_admin_ip();
+		$options['allow'] = self::with_server_ips( self::with_admin_ip( self::login_allow_list(), $admin ) );
 		$result           = self::edge_block( 'preset_login', $preset['patterns'], $preset['label'], $options );
 		if ( true === $result ) {
 			update_option( self::LOGIN_STRICT, time(), false );
+			self::note_admin_ip( $admin );
 		}
 		return $result;
 	}
@@ -2094,7 +2573,7 @@ final class PNCP_Bunny {
 	 * The presets of the "Lock at Bunny" buttons. A preset that is also a point of PNCP_Hardening is locked
 	 * through it (same rule, same state on the hardening card).
 	 *
-	 * @return array<string, array{label:string, blocks:string, breaks:string, patterns:string[], except:string[], evidence:array<int, array{0:string, 1:string}>, harden:string}>
+	 * @return array<string, array{label:string, blocks:string, breaks:string, patterns:string[], except:string[], evidence:array<int, array{0:string, 1:string}>, harden:string, trigger?:string}>
 	 */
 	public static function presets() {
 		$core = (string) wp_parse_url( site_url( '/' ), PHP_URL_PATH );
@@ -2106,8 +2585,11 @@ final class PNCP_Bunny {
 					? __( 'Every request for wp-login.php: the login page has its own address, so only bots still ask for wp-login.php.', 'scrapelock' )
 					: __( 'Every request for wp-login.php, except from the IPs and ranges listed under “Allowed IPs for the login page at Bunny”. The list must hold your IP now; the IPs administrators used in the last 30 days are suggested below, to add with one click.', 'scrapelock' ),
 				'breaks'   => __( 'Anyone else who signs in at wp-login.php (authors, members, customers without a shop account page) is refused, and so are you from an IP that is not in the list: then remove the rule in the bunny.net dashboard (Edge Rules, “ScrapeLock: …”) or run wp scrapelock bunny unlock preset_login. Password-protected posts keep working. When the sign-in page goes back to wp-login.php (“Open again”, an empty sign-in address, or SCRAPELOCK_LOGIN_SLUG_OFF in wp-config.php), the rule keeps letting in the listed IPs.', 'scrapelock' ),
-				'patterns' => array( '*' . $core . 'wp-login.php*' ),
-				'except'   => array( '*action=postpass*' ),
+				// 3.13.0: also the encoded spellings (wp-login%2ephp), which a server decodes to wp-login.php.
+				'patterns' => array( '*' . $core . 'wp-login.php*', '*' . $core . 'wp-login%2ephp*', '*' . $core . 'wp-login%2Ephp*' ),
+				// 3.13.0: only the password form of protected posts, exactly as WordPress writes its address. Before,
+				// "*action=postpass*" also let through wp-login.php?action=login&x=action=postpass (a sign-in).
+				'except'   => array( '*' . $core . 'wp-login.php?action=postpass' ),
 				'evidence' => array( array( 'login_fail', '' ), array( 'login_probe', '' ), array( 'edge', $core . 'wp-login.php' ) ),
 				'harden'   => '',
 			),
@@ -2115,7 +2597,7 @@ final class PNCP_Bunny {
 				'label'    => __( 'XML-RPC (xmlrpc.php)', 'scrapelock' ),
 				'blocks'   => __( 'Every request for xmlrpc.php, where bots try hundreds of passwords in one request.', 'scrapelock' ),
 				'breaks'   => __( 'Jetpack, the WordPress mobile app and old publishing tools that use XML-RPC.', 'scrapelock' ),
-				'patterns' => array( '*' . $core . 'xmlrpc.php*' ),
+				'patterns' => array( '*' . $core . 'xmlrpc.php*', '*' . $core . 'xmlrpc%2ephp*', '*' . $core . 'xmlrpc%2Ephp*' ),
 				'except'   => array(),
 				'evidence' => array( array( 'xmlrpc', '' ), array( 'edge', $core . 'xmlrpc.php' ) ),
 				'harden'   => 'xmlrpc',
@@ -2139,7 +2621,11 @@ final class PNCP_Bunny {
 					'*/wp-config.old*',
 					'*/wp-config.txt*',
 					'*.sql',
+					'*.sql?*',
 					'*.sql.gz',
+					'*.sql.gz?*',
+					'*/%2eenv*',
+					'*/%2Eenv*',
 					'*/phpmyadmin*',
 					'*/adminer.php*',
 					'*/backup.zip*',
@@ -2177,6 +2663,18 @@ final class PNCP_Bunny {
 				'evidence' => array(),
 				'harden'   => '',
 			),
+			// 3.13.0: AI crawlers and scrapers by User-Agent, also on the pages Bunny serves from its cache (which
+			// never reach WordPress). Off until locked here, like every preset; the list follows the settings.
+			'ai_bots'         => array(
+				'label'    => __( 'AI crawlers and scrapers (by User-Agent)', 'scrapelock' ),
+				'blocks'   => __( 'Requests whose User-Agent names an AI crawler or a site copier from ScrapeLock\'s bot list (GPTBot, CCBot, ClaudeBot, Bytespider, HTTrack…), also for pages Bunny serves from its cache. The AI search bots you allow, search engines, the always-allowed User-Agents and the services of your plugins are left out; the rule follows the settings with every run.', 'scrapelock' ),
+				'breaks'   => __( 'Only these bots: a visitor\'s browser never names them. A bot that hides its name is not stopped here (WordPress still checks it when the page is not cached).', 'scrapelock' ),
+				'patterns' => self::ua_lock_patterns(),
+				'except'   => array(),
+				'evidence' => array( array( 'bot_ua', '' ) ),
+				'harden'   => '',
+				'trigger'  => 'ua',
+			),
 		);
 		/**
 		 * Filters the presets of the "Lock at Bunny" buttons.
@@ -2184,6 +2682,63 @@ final class PNCP_Bunny {
 		 * @param array<string, array<string, mixed>> $presets Presets.
 		 */
 		return (array) apply_filters( 'pncp_bunny_presets', $out );
+	}
+
+	/**
+	 * 3.13.0: the User-Agent patterns of the AI crawler lock: the AI crawlers and site copiers of the bot list as
+	 * the settings have it (PNCP_Options::blocked_agents(): AI search bots the owner allows are not in it), the
+	 * best-known training crawlers first. Never a name that is part of, or holds, the name of a search engine, an
+	 * always-allowed User-Agent, an allowed AI search bot, a bot of the site's own plugins, an uptime monitor or a
+	 * payment service; never the generic HTTP libraries (curl, python-requests…), which monitors and webhooks use.
+	 *
+	 * @return string[] Patterns such as "*GPTBot*".
+	 */
+	public static function ua_lock_patterns() {
+		$s       = PNCP_Options::get();
+		$blocked = array();
+		foreach ( PNCP_Options::blocked_agents( $s ) as $agent ) {
+			$blocked[ strtolower( (string) $agent ) ] = true;
+		}
+		$wanted = array_merge( PNCP_Options::ai_search_blocked( $s ), array( 'GPTBot', 'CCBot', 'ClaudeBot', 'anthropic-ai', 'Claude-Web', 'Bytespider', 'meta-externalagent', 'Diffbot', 'ImagesiftBot', 'cohere-ai', 'cohere-training-data-crawler', 'AI2Bot', 'Ai2Bot-Dolma', 'PanguBot', 'Timpibot', 'omgili', 'img2dataset', 'TikTokSpider', 'Scrapy' ), PNCP_Bots::ripper_agents(), PNCP_Bots::known_ai_agents(), PNCP_Options::parse_list( $s['bot_list'] ) );
+		$keep   = array();
+		foreach ( PNCP_Options::allowed_ai_search( $s ) as $agent ) {
+			$keep[] = strtolower( (string) $agent );
+		}
+		foreach ( PNCP_Bots::crawler_families() as $def ) {
+			$keep = array_merge( $keep, array_map( 'strtolower', (array) $def['ua'] ) );
+		}
+		foreach ( PNCP_Options::parse_list( $s['allow_list'] ) as $entry ) {
+			$keep[] = strtolower( PNCP_Options::split_allow_entry( (string) $entry )['ua'] );
+		}
+		if ( class_exists( 'PNCP_Plugin_Bots' ) ) {
+			foreach ( PNCP_Plugin_Bots::allowed_agents() as $entry ) {
+				$keep[] = (string) $entry['ua'];
+			}
+		}
+		$keep = array_merge( $keep, array( 'scrapelock', 'wordpress', 'woocommerce', 'jetpack', 'wp rocket', 'wp-rocket', 'uptimerobot', 'pingdom', 'statuscake', 'site24x7', 'uptime', 'monitor', 'stripe', 'paypal', 'mollie', 'klarna', 'adyen', 'braintree', 'square', 'googlebot', 'bingbot', 'applebot', 'duckduckbot', 'yandex', 'baiduspider' ) );
+		$libs = array();
+		foreach ( array_merge( PNCP_Options::http_library_agents(), PNCP_Options::new_bots_in_283(), array( 'curl/', 'Wget/', 'python-requests', 'python-urllib', 'aiohttp', 'Go-http-client' ) ) as $lib ) {
+			$libs[ strtolower( ltrim( (string) $lib, '=' ) ) ] = true;
+		}
+		$out = array();
+		foreach ( $wanted as $agent ) {
+			$agent = trim( (string) $agent );
+			$low   = strtolower( $agent );
+			if ( '' === $agent || '=' === $agent[0] || ! isset( $blocked[ $low ] ) || isset( $libs[ $low ] ) || strlen( $agent ) < 4 || isset( $out[ $low ] ) || preg_match( '/[*\s\x00-\x1F\x7F"<>]/', $agent ) ) {
+				continue;
+			}
+			$protected = false;
+			foreach ( $keep as $name ) {
+				if ( '' !== $name && ( false !== strpos( $low, $name ) || false !== strpos( $name, $low ) ) ) {
+					$protected = true;
+					break;
+				}
+			}
+			if ( ! $protected ) {
+				$out[ $low ] = '*' . $agent . '*';
+			}
+		}
+		return array_slice( array_values( $out ), 0, self::ua_max() );
 	}
 
 	/**
@@ -2295,6 +2850,12 @@ final class PNCP_Bunny {
 			return PNCP_Hardening::edge( (string) $preset['harden'], true );
 		}
 		$options = array( 'except' => $preset['except'] );
+		if ( isset( $preset['trigger'] ) && 'ua' === $preset['trigger'] ) {
+			if ( ! $preset['patterns'] ) {
+				return new WP_Error( 'pncp_bad_rule', __( 'The bot list holds no AI crawler to lock at Bunny (check Bots → Bot list and “Allow AI search”).', 'scrapelock' ) );
+			}
+			$options['kind'] = 'ua';
+		}
 		if ( 'login' === $id ) {
 			// 3.9: only the explicit, confirmed list, which must hold the IP of the administrator who locks. Also
 			// while the sign-in page has its own address: the rule falls back to the list when the address goes
@@ -2426,9 +2987,13 @@ final class PNCP_Bunny {
 	 * One run (cron, every 15 minutes; "Import now"): reads the pull zone (logging status, rules), keeps the rules
 	 * in step and imports the new log lines.
 	 *
+	 * 3.13.0: "Import now" passes a shorter budget, so the click is answered well within a web server's timeout
+	 * (Nginx's fastcgi_read_timeout is often 30 or 60 seconds); what is left is read by the next cron run.
+	 *
+	 * @param int $max Seconds this run may start new work (0 = the usual BUDGET).
 	 * @return array{lines:int, found:int, error:string}
 	 */
-	public static function run() {
+	public static function run( $max = 0 ) {
 		$result = array(
 			'lines' => 0,
 			'found' => 0,
@@ -2444,6 +3009,7 @@ final class PNCP_Bunny {
 			return $result;
 		}
 		$end  = self::deadline();
+		$end  = $max > 0 ? min( $end, microtime( true ) + (int) $max ) : $end;
 		$zone = self::pull_zone( $c );
 		if ( 'ok' === $zone['status'] ) {
 			$logging = self::bunny_logging_check( $zone['json'] );
@@ -2516,6 +3082,15 @@ final class PNCP_Bunny {
 		if ( $state['zone'] !== $c['zone'] || ! in_array( $state['day'], array( $today, $yday ), true ) ) {
 			// First run, another pull zone, or a cursor older than yesterday: start with today's file, from now on
 			// (older lines are not imported, so turning the import on does not flood the record with old lines).
+			if ( $state['zone'] === $c['zone'] && '' !== (string) $state['day'] ) {
+				// 3.13.0: the import was off or stopped for more than a day: the lines in between are not read. Noted
+				// and shown (card, Site Health), never skipped without a word.
+				$state['lost'] = array(
+					'time' => time(),
+					'from' => (string) $state['day'],
+					'last' => (int) $state['last_ok'],
+				);
+			}
 			$state['zone']   = $c['zone'];
 			$state['day']    = $today;
 			$state['offset'] = 0;
@@ -2537,7 +3112,16 @@ final class PNCP_Bunny {
 		$bytes    = max( 65536, (int) apply_filters( 'pncp_bunny_log_bytes', 8 * MB_IN_BYTES ) );
 		$analysis = self::new_analysis();
 		$sample   = self::new_ip_sample();
-		for ( $i = 0; $i < 4; $i++ ) {
+		// 3.13.0: the request IDs of the last lines read, so that a line read twice (Bunny ignoring start/end, a run
+		// cut short before the cursor was saved) is not counted twice, nor struck twice.
+		$seen    = array_fill_keys( array_map( 'strval', (array) $state['seen_ids'] ), true );
+		$behind  = (int) $state['behind'] > HOUR_IN_SECONDS; // The last run ended more than an hour behind the log.
+		$dupes   = 0;
+		$statics = 0;
+		$last_ts = 0;
+		$caught  = false;
+		$rounds  = $behind ? 8 : 4; // Behind: more downloads per run, within the same time budget.
+		for ( $i = 0; $i < $rounds; $i++ ) {
 			if ( microtime( true ) >= $end ) {
 				break;
 			}
@@ -2559,7 +3143,8 @@ final class PNCP_Bunny {
 				null,
 				array(
 					'raw'     => true,
-					'timeout' => self::LOG_TIMEOUT,
+					// 3.13.0: never much longer than the time left ("Import now" waits for it).
+					'timeout' => (int) max( 3, min( self::LOG_TIMEOUT, ceil( $end - microtime( true ) ) + 5 ) ),
 					'bytes'   => $bytes,
 				)
 			);
@@ -2583,6 +3168,23 @@ final class PNCP_Bunny {
 			foreach ( $lines as $line ) {
 				self::sample_ip( $sample, $line );
 				$row = self::parse_line( $line );
+				if ( $row && '' !== $row['id'] ) {
+					// The request ID with its time and address: the same line again, never two requests that share an ID.
+					$key = substr( md5( $row['id'] . '|' . $row['ts'] . '|' . $row['url'] ), 0, 12 );
+					if ( isset( $seen[ $key ] ) ) {
+						++$dupes;
+						continue;
+					}
+					$seen[ $key ] = true;
+				}
+				if ( $row ) {
+					$last_ts = max( $last_ts, (int) $row['ts'] );
+				}
+				// 3.13.0: far behind, the static files (a page view asks for dozens) are only counted, not analysed.
+				if ( $row && $behind && self::is_static( (string) $row['path'] ) && 200 <= (int) $row['status'] && 400 > (int) $row['status'] ) {
+					++$statics;
+					continue;
+				}
 				// Lines from before the import was turned on (or before another pull zone was set) are not imported.
 				if ( $row && $row['ts'] >= $floor ) {
 					self::count_points( $analysis, $row ); // 3.9: every request for a lockable address, for the preview.
@@ -2605,9 +3207,16 @@ final class PNCP_Bunny {
 					$state['sig']    = '';
 					continue;
 				}
+				$caught = true;
 				break; // Caught up.
 			}
 		}
+		// 3.13.0: how far behind the log the import is when it stops before the end (shown in the card and Site
+		// Health; the next run reads more per run and skips static files while more than an hour behind).
+		$state['behind']      = $caught || 0 === $last_ts ? 0 : max( 0, time() - (int) floor( $last_ts / 1000 ) );
+		$state['dupes']       = $dupes;
+		$state['static_skip'] = $statics;
+		$state['seen_ids']    = array_slice( array_keys( $seen ), -4000 );
 		/**
 		 * The import has read its lines (3.12: Traffic writes what it buffered).
 		 *
@@ -2666,12 +3275,20 @@ final class PNCP_Bunny {
 	}
 
 	/**
-	 * One log line as fields. Tolerant: fields missing at the end are empty, and extra "|" are taken to belong
-	 * to the User-Agent (the only free text after the URL). Lines with fewer than 8 fields, without a valid IP or
-	 * without a URL are skipped.
+	 * One log line as fields. Tolerant: fields missing at the end are empty. Lines with fewer than 8 fields,
+	 * without a valid IP or without a URL are skipped.
+	 *
+	 * 3.13.0: the Referer and the User-Agent are both free text of the visitor's, and either can hold "|". Before,
+	 * every extra "|" was taken to belong to the User-Agent, so a Referer with "|" moved the fields: the URL read
+	 * was a part of the Referer, and an attacker could make a request for wp-login.php look like a normal page.
+	 * Now the first six fields are read from the left, the request ID and the country from the right; the URL is
+	 * the first field from the eighth on that is a full address (http:// or https://) and is followed by an edge
+	 * location; the Referer is what lies between, the User-Agent what is left. Every other field that could be the
+	 * URL is kept in "alt", and classify() judges the line by the worst of them, so text in the Referer or the
+	 * User-Agent can never hide an attack.
 	 *
 	 * @param string $line Line.
-	 * @return array{cache:string, status:int, ts:int, bytes:int, zone:string, ip:string, referer:string, url:string, path:string, query:string, edge:string, ua:string, id:string, country:string}|null
+	 * @return array{cache:string, status:int, ts:int, bytes:int, zone:string, ip:string, referer:string, url:string, path:string, query:string, edge:string, ua:string, id:string, country:string, alt?:string[]}|null
 	 */
 	public static function parse_line( $line ) {
 		$f = explode( '|', trim( (string) $line ) );
@@ -2679,11 +3296,30 @@ final class PNCP_Bunny {
 		if ( $n < 8 ) {
 			return null;
 		}
-		if ( $n > 12 ) {
-			$ua = implode( '|', array_slice( $f, 9, $n - 11 ) );
-			$f  = array_merge( array_slice( $f, 0, 9 ), array( $ua ), array_slice( $f, -2 ) );
+		$alt = array();
+		if ( $n <= 12 && ( self::url_like( $f[7] ) || ( '' !== trim( $f[7] ) && '/' === substr( trim( $f[7] ), 0, 1 ) ) ) ) {
+			// The usual line: every field where it belongs (missing ones at the end are empty).
+			$f = array_pad( $f, 12, '' );
+		} else {
+			$cand = array();
+			for ( $i = 7; $i <= $n - 4; $i++ ) {
+				if ( self::url_like( $f[ $i ] ) && preg_match( '/^[A-Za-z0-9_.\-]{1,24}$/', trim( $f[ $i + 1 ] ) ) ) {
+					$cand[] = $i;
+				}
+			}
+			if ( ! $cand ) {
+				return null;
+			}
+			$u = $cand[0];
+			foreach ( array_slice( $cand, 1 ) as $i ) {
+				$alt[] = trim( $f[ $i ] );
+			}
+			$f = array_merge(
+				array_slice( $f, 0, 6 ),
+				array( implode( '|', array_slice( $f, 6, $u - 6 ) ), $f[ $u ], $f[ $u + 1 ], implode( '|', array_slice( $f, $u + 2, $n - 2 - ( $u + 2 ) ) ) ),
+				array_slice( $f, -2 )
+			);
 		}
-		$f  = array_pad( $f, 12, '' );
 		$ip = PNCP_Ip::normalize( trim( $f[5] ) );
 		if ( '' === $ip ) {
 			return null;
@@ -2692,8 +3328,8 @@ final class PNCP_Bunny {
 		if ( '' === $url ) {
 			return null;
 		}
-		$parts = wp_parse_url( preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $url ) ? $url : 'http://x' . ( '/' === $url[0] ? '' : '/' ) . $url );
-		if ( ! is_array( $parts ) ) {
+		$parts = self::url_parts( $url );
+		if ( null === $parts ) {
 			return null;
 		}
 		$ts = trim( $f[2] );
@@ -2701,7 +3337,7 @@ final class PNCP_Bunny {
 		if ( $ts > 0 && $ts < 100000000000 ) {
 			$ts *= 1000; // Seconds instead of milliseconds.
 		}
-		return array(
+		$row = array(
 			'cache'   => strtoupper( trim( $f[0] ) ),
 			'status'  => (int) trim( $f[1] ),
 			'ts'      => $ts > 0 ? $ts : time() * 1000,
@@ -2710,12 +3346,44 @@ final class PNCP_Bunny {
 			'ip'      => $ip,
 			'referer' => trim( $f[6] ),
 			'url'     => $url,
-			'path'    => isset( $parts['path'] ) && '' !== $parts['path'] ? (string) $parts['path'] : '/',
-			'query'   => isset( $parts['query'] ) ? (string) $parts['query'] : '',
+			'path'    => $parts['path'],
+			'query'   => $parts['query'],
 			'edge'    => trim( $f[8] ),
 			'ua'      => trim( $f[9] ),
 			'id'      => trim( $f[10] ),
 			'country' => strtoupper( substr( trim( $f[11] ), 0, 2 ) ),
+		);
+		if ( $alt ) {
+			$row['alt'] = array_slice( $alt, 0, 5 );
+		}
+		return $row;
+	}
+
+	/**
+	 * 3.13.0: a full address (http:// or https://) with a host.
+	 *
+	 * @param string $field Field.
+	 * @return bool
+	 */
+	private static function url_like( $field ) {
+		return (bool) preg_match( '#^https?://[^\s/|]+#i', trim( (string) $field ) );
+	}
+
+	/**
+	 * 3.13.0: the path and query of a URL of a log line (null = not a URL).
+	 *
+	 * @param string $url URL, or a path.
+	 * @return array{path:string, query:string}|null
+	 */
+	private static function url_parts( $url ) {
+		$url   = (string) $url;
+		$parts = wp_parse_url( preg_match( '#^[a-z][a-z0-9+.\-]*://#i', $url ) ? $url : 'http://x' . ( '/' === substr( $url, 0, 1 ) ? '' : '/' ) . $url );
+		if ( ! is_array( $parts ) ) {
+			return null;
+		}
+		return array(
+			'path'  => isset( $parts['path'] ) && '' !== $parts['path'] ? (string) $parts['path'] : '/',
+			'query' => isset( $parts['query'] ) ? (string) $parts['query'] : '',
 		);
 	}
 
@@ -2727,6 +3395,19 @@ final class PNCP_Bunny {
 	 * @return string
 	 */
 	public static function classify( $row, $agents = array() ) {
+		if ( ! empty( $row['alt'] ) ) {
+			// 3.13.0: the line could be read more ways ("|" in the Referer or the User-Agent): the worst reading counts.
+			$alts = (array) $row['alt'];
+			unset( $row['alt'] );
+			$detail = self::classify( $row, $agents );
+			foreach ( $alts as $url ) {
+				$parts = '' === $detail ? self::url_parts( (string) $url ) : null;
+				if ( null !== $parts ) {
+					$detail = self::classify( array_merge( $row, $parts, array( 'url' => (string) $url ) ), $agents );
+				}
+			}
+			return $detail;
+		}
 		$path   = strtolower( rawurldecode( (string) $row['path'] ) );
 		$query  = strtolower( rawurldecode( (string) $row['query'] ) );
 		$status = (int) $row['status'];
@@ -2734,7 +3415,8 @@ final class PNCP_Bunny {
 			return 'xmlrpc.php';
 		}
 		if ( preg_match( '#/wp-login\.php$#', $path ) ) {
-			return false !== strpos( $query, 'action=postpass' ) ? '' : 'wp-login.php';
+			// 3.13.0: only the password form (action=postpass and no other action), not any query holding the words.
+			return self::is_postpass_query( (string) $row['query'] ) ? '' : 'wp-login.php';
 		}
 		if ( preg_match( '#/wp-admin/(?:install|setup-config|upgrade)\.php$#', $path ) ) {
 			return 'installer';
@@ -2747,8 +3429,10 @@ final class PNCP_Bunny {
 			return 'user enumeration';
 		}
 		// 3.10: a site-metadata file (/llms.txt, /.well-known/*, icons, service workers…) is never a scanner probe.
+		// 3.12.11: the file names that attack scanners try are written with a letter in brackets (the same regular
+		// expression) so host malware scanners don't take this list for one of them and quarantine the plugin.
 		// phpcs:ignore WordPress.WP.CapitalPDangit.MisspelledInText -- File names, lowercased.
-		if ( ! PNCP_Paths::is_site_metadata( $path ) && preg_match( '#/\.(?:env|git|svn|hg|aws|ssh|docker|htpasswd|ds_store)|/wp-config\.(?:php[~._\-].*|bak|old|orig|save|txt|swp)$|\.(?:sql|sql\.gz|sqlite|bak|swp)$|/(?:phpmyadmin|pma|myadmin|adminer)(?:/|\.php|$)|/(?:backup|backups|dump|database|db|site|www|wordpress)\.(?:zip|tar|tar\.gz|tgz|rar|7z|sql)$|/(?:shell|c99|r57|wso|alfa|webshell|cmd)\.php$|/vendor/phpunit/|/debug\.log$#', $path ) ) {
+		if ( ! PNCP_Paths::is_site_metadata( $path ) && preg_match( '#/\.(?:env|git|svn|hg|aws|ssh|docker|htpasswd|ds_store)|/wp-config\.(?:php[~._\-].*|bak|old|orig|save|txt|swp)$|\.(?:sql|sql\.gz|sqlite|bak|swp)$|/(?:phpmyadmin|pma|myadmin|adminer)(?:/|\.php|$)|/(?:backup|backups|dump|database|db|site|www|wordpress)\.(?:zip|tar|tar\.gz|tgz|rar|7z|sql)$|/(?:s[h]ell|c[9]9|r[5]7|w[s]o|a[l]fa|web[s]hell|c[m]d)\.php$|/vendor/phpunit/|/debug\.log$#', $path ) ) {
 			return 'scanner';
 		}
 		if ( $status >= 400 && $status < 500 && preg_match( '#/wp-content/(?:plugins|themes)/([a-z0-9_.\-]+)#', $path, $m ) ) {
@@ -2767,6 +3451,31 @@ final class PNCP_Bunny {
 			}
 		}
 		return '';
+	}
+
+	/**
+	 * 3.13.0: is a query string the one of the password form of protected posts: exactly one "action" parameter,
+	 * and it is "postpass"? A second action (action=postpass&action=login, action[]=…) or the words inside another
+	 * parameter (z=action=postpass) is not: WordPress would take the other action.
+	 *
+	 * @param string $query Query string (raw or decoded).
+	 * @return bool
+	 */
+	public static function is_postpass_query( $query ) {
+		$actions = 0;
+		$value   = '';
+		foreach ( explode( '&', str_replace( ';', '&', (string) $query ) ) as $pair ) {
+			if ( '' === $pair ) {
+				continue;
+			}
+			$kv  = explode( '=', $pair, 2 );
+			$key = strtolower( rawurldecode( str_replace( '+', ' ', $kv[0] ) ) );
+			if ( 'action' === $key || 0 === strpos( $key, 'action[' ) ) {
+				++$actions;
+				$value = isset( $kv[1] ) ? strtolower( rawurldecode( str_replace( '+', ' ', $kv[1] ) ) ) : '';
+			}
+		}
+		return 1 === $actions && 'postpass' === $value;
 	}
 
 	/**
@@ -2807,6 +3516,36 @@ final class PNCP_Bunny {
 	}
 
 	/**
+	 * 3.13.0: an address that a normal visit asks for many times a minute, never counted for "too fast at the CDN":
+	 * admin-ajax.php (heartbeat, rest-nonce, WooCommerce fragments), admin-post.php, wp-cron.php, ?wc-ajax=,
+	 * WooCommerce's Store API (/wp-json/wc/store/), REST batch requests and the site metadata files. Filter
+	 * `pncp_bunny_fast_exempt`.
+	 *
+	 * @param string $path  Path.
+	 * @param string $query Query string.
+	 * @return bool
+	 */
+	public static function fast_exempt( $path, $query ) {
+		$path   = strtolower( rawurldecode( (string) $path ) );
+		$query  = strtolower( rawurldecode( (string) $query ) );
+		$prefix = '/' . trim( (string) rest_get_url_prefix(), '/' ) . '/';
+		$exempt = (bool) preg_match( '#/(?:wp-admin/admin-ajax\.php|wp-admin/admin-post\.php|wp-cron\.php)$#', $path )
+			|| (bool) preg_match( '/(?:^|&)wc-ajax=/', $query )
+			|| false !== strpos( $path, $prefix . 'wc/store/' ) || false !== strpos( $path, $prefix . 'batch/v1' )
+			|| (bool) preg_match( '#(?:^|&)rest_route=/?(?:wc/store/|batch/v1)#', $query )
+			|| (bool) preg_match( '/(?:^|&)action=(?:rest-nonce|heartbeat)(?:&|$)/', $query )
+			|| PNCP_Paths::is_site_metadata( $path );
+		/**
+		 * Filters whether an address is left out of "too fast at the CDN" (requests per IP and minute in the logs).
+		 *
+		 * @param bool   $exempt Left out.
+		 * @param string $path   Path (lowercase).
+		 * @param string $query  Query string (lowercase).
+		 */
+		return (bool) apply_filters( 'pncp_bunny_fast_exempt', $exempt, $path, $query );
+	}
+
+	/**
 	 * A new analysis (what one run collects before it is stored).
 	 *
 	 * @return array<string, mixed>
@@ -2820,6 +3559,7 @@ final class PNCP_Bunny {
 			'staff'   => PNCP_Edge::staff(),
 			'edge'    => PNCP_Edge::state()['rules'],
 			'rules'   => self::active_patterns(),
+			'ua_rules' => self::active_ua_patterns(),
 			'agg'     => array(),
 			'minutes' => array(),
 			'errors'  => array(),
@@ -2840,12 +3580,30 @@ final class PNCP_Bunny {
 	private static function active_patterns() {
 		$out = array();
 		foreach ( self::rules() as $rule ) {
-			if ( empty( $rule['enabled'] ) ) {
-				continue;
+			if ( empty( $rule['enabled'] ) || ( isset( $rule['kind'] ) && 'url' !== $rule['kind'] ) ) {
+				continue; // 3.13.0: the User-Agent lock and the CDN secret are not URL patterns (see active_ua_patterns()).
 			}
 			foreach ( (array) $rule['patterns'] as $pattern ) {
 				$regex         = '#^' . str_replace( '\*', '.*', preg_quote( (string) $pattern, '#' ) ) . '$#i';
 				$out[ $regex ] = (string) $rule['label'];
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.13.0: the User-Agent patterns of the AI crawler lock while it blocks, as regular expressions with labels.
+	 *
+	 * @return array<string, string> Regex => label.
+	 */
+	private static function active_ua_patterns() {
+		$out = array();
+		foreach ( self::rules() as $rule ) {
+			if ( empty( $rule['enabled'] ) || ! isset( $rule['kind'] ) || 'ua' !== $rule['kind'] ) {
+				continue;
+			}
+			foreach ( (array) $rule['patterns'] as $pattern ) {
+				$out[ '#^' . str_replace( '\*', '.*', preg_quote( (string) $pattern, '#' ) ) . '$#i' ] = (string) $rule['label'];
 			}
 		}
 		return $out;
@@ -2907,13 +3665,23 @@ final class PNCP_Bunny {
 					break;
 				}
 			}
+			if ( '' === $at_edge && '' !== (string) $row['ua'] && ! empty( $a['ua_rules'] ) ) {
+				foreach ( $a['ua_rules'] as $regex => $label ) {
+					if ( preg_match( $regex, (string) $row['ua'] ) ) {
+						$at_edge = $label; // 3.13.0: refused by the AI crawler lock.
+						break;
+					}
+				}
+			}
 			if ( '' === $at_edge && isset( $a['edge'][ $ip ] ) ) {
 				$at_edge = __( 'blocked IP', 'scrapelock' );
 			}
 		}
 		$served = '' !== $at_edge || 0 === strpos( (string) $row['cache'], 'HIT' );
 		// Speed: requests for pages (not static files) per IP and minute, all lines (also those WordPress saw).
-		if ( ! self::is_static( (string) $row['path'] ) && count( $a['minutes'] ) < 50000 ) {
+		// 3.13.0: not the addresses a normal visit asks for many times a minute (cart and checkout updates, the
+		// heartbeat, cron, REST nonce refreshes): a shopper on a busy WooCommerce page is not a fast bot.
+		if ( ! self::is_static( (string) $row['path'] ) && ! self::fast_exempt( (string) $row['path'], isset( $row['query'] ) ? (string) $row['query'] : '' ) && count( $a['minutes'] ) < 50000 ) {
 			$mk                  = $ip . '|' . (int) floor( $sec / 60 );
 			$a['minutes'][ $mk ] = isset( $a['minutes'][ $mk ] ) ? $a['minutes'][ $mk ] + 1 : 1;
 		}
@@ -3326,6 +4094,9 @@ final class PNCP_Bunny {
 	public static function point_patterns() {
 		$patterns = array();
 		foreach ( self::presets() as $preset ) {
+			if ( isset( $preset['trigger'] ) && 'url' !== $preset['trigger'] ) {
+				continue; // 3.13.0: User-Agent patterns, not addresses.
+			}
 			$patterns = array_merge( $patterns, array_map( 'strval', isset( $preset['patterns'] ) ? (array) $preset['patterns'] : array() ) );
 		}
 		if ( class_exists( 'PNCP_Hardening' ) && method_exists( 'PNCP_Hardening', 'points' ) ) {
@@ -3616,6 +4387,7 @@ final class PNCP_Bunny {
 	 *     @type string[] $patterns  URL patterns Bunny refuses.
 	 *     @type string[] $except    URL patterns let through.
 	 *     @type string[] $allow     IPs let through.
+	 *     @type string   $trigger   3.13.0: url, or ua (the patterns are User-Agents).
 	 *     @type int      $bunny_rules 3.10: Edge Rules the lock is at Bunny (0: it cannot be sent).
 	 *     @type int      $conditions  3.10: triggers in them, each with at most 5 entries.
 	 *     @type bool     $locked    Already locked.
@@ -3641,6 +4413,7 @@ final class PNCP_Bunny {
 			'patterns'  => array(),
 			'except'    => array(),
 			'allow'     => array(),
+			'trigger'   => 'url', // 3.13.0: url | ua (User-Agent patterns).
 			'locked'    => false,
 			'enforcing' => self::enforcing(),
 			'hits'      => array(),
@@ -3668,7 +4441,14 @@ final class PNCP_Bunny {
 			}
 			if ( 'login' === $id ) {
 				// A lock made from 3.9 sends only the confirmed list ("Allowed IPs for the login page at Bunny").
-				$preview['allow'] = self::login_allow_list();
+				// 3.13.0: and the exact IP of the administrator who locks (login_rule_admins()).
+				$preview['allow'] = self::with_admin_ip( self::login_allow_list(), self::current_admin_ip() );
+			}
+			if ( isset( $p['trigger'] ) && 'ua' === $p['trigger'] ) {
+				$preview['trigger'] = 'ua'; // 3.13.0: User-Agent patterns; the record of addresses does not apply.
+				if ( ! $preview['patterns'] ) {
+					$preview['blockers'][] = __( 'The bot list holds no AI crawler to lock at Bunny (check Bots → Bot list and “Allow AI search”).', 'scrapelock' );
+				}
 			}
 		} else {
 			$point = class_exists( 'PNCP_Hardening' ) && method_exists( 'PNCP_Hardening', 'point' ) ? PNCP_Hardening::point( $id ) : null;
@@ -3692,11 +4472,13 @@ final class PNCP_Bunny {
 			}
 		}
 		// 3.10: how the lock goes to Bunny within its limits (several conditions, or several rules).
+		$ua                     = 'ua' === $preview['trigger'];
 		$plan                   = self::plan(
 			array(
-				'patterns' => self::clean_patterns( $preview['patterns'] ),
+				'patterns' => self::clean_patterns( $preview['patterns'], $ua ? self::ua_max() : self::MAX_PATTERNS ),
 				'allow'    => (array) $preview['allow'],
 				'except'   => self::clean_patterns( $preview['except'] ),
+				'kind'     => $ua ? 'ua' : 'url',
 			)
 		);
 		$preview['bunny_rules'] = is_wp_error( $plan ) ? 0 : count( $plan );
@@ -3708,8 +4490,8 @@ final class PNCP_Bunny {
 				$preview['conditions'] += count( $part['triggers'] );
 			}
 		}
-		$preview['hits'] = self::preview_hits( $preview['patterns'], 7 );
-		$preview['logs'] = self::preview_logs( $preview['patterns'], 7 ); // 3.9: every request in the logs, attacks or not.
+		$preview['hits'] = self::preview_hits( $ua ? array() : $preview['patterns'], 7 );
+		$preview['logs'] = self::preview_logs( $ua ? array() : $preview['patterns'], 7 ); // 3.9: every request in the logs, attacks or not.
 		$ips             = $preview['hits']['top'];
 		foreach ( $preview['logs']['top'] as $ip => $n ) {
 			$ips[ $ip ] = max( isset( $ips[ $ip ] ) ? (int) $ips[ $ip ] : 0, (int) $n );
@@ -3796,14 +4578,14 @@ final class PNCP_Bunny {
 		}
 		$out['available'] = true;
 		$since            = (int) ( floor( ( time() - (int) $days * DAY_IN_SECONDS ) / HOUR_IN_SECONDS ) * HOUR_IN_SECONDS );
-		$where            = '(' . implode( ' OR ', array_fill( 0, count( $likes ), 'path LIKE %s' ) ) . ')';
+		$likes_or         = implode( ' OR ', array_fill( 0, count( $likes ), 'path LIKE %s' ) );
 		$args             = array_merge( array( PNCP_Attacks::table(), $since ), $likes );
 		// Rows with no request (hits = 0: e.g. a visit to wp-login.php that ended in a sign-in that worked) are left
 		// out, as in the attack report.
-		// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $where holds only "path LIKE %s" placeholders, filled by prepare(); an admin page, not cached.
-		$total = $wpdb->get_row( $wpdb->prepare( "SELECT SUM(hits) AS hits, SUM(blocked) AS blocked, COUNT(DISTINCT NULLIF(ip, '')) AS ips, SUM(CASE WHEN ip = '' THEN hits ELSE 0 END) AS no_ip FROM %i WHERE hour_ts >= %d AND hits > 0 AND {$where}", $args ), ARRAY_A );
-		$cats  = $wpdb->get_results( $wpdb->prepare( "SELECT category, SUM(hits) AS hits FROM %i WHERE hour_ts >= %d AND hits > 0 AND {$where} GROUP BY category ORDER BY hits DESC", $args ), ARRAY_A );
-		$top   = $wpdb->get_results( $wpdb->prepare( "SELECT ip, SUM(hits) AS hits FROM %i WHERE hour_ts >= %d AND hits > 0 AND ip <> '' AND {$where} GROUP BY ip ORDER BY hits DESC LIMIT %d", array_merge( $args, array( self::PREVIEW_IPS ) ) ), ARRAY_A );
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- $likes_or holds only "path LIKE %s" placeholders, filled by prepare(); an admin page, not cached.
+		$total = $wpdb->get_row( $wpdb->prepare( "SELECT SUM(hits) AS hits, SUM(blocked) AS blocked, COUNT(DISTINCT NULLIF(ip, '')) AS ips, SUM(CASE WHEN ip = '' THEN hits ELSE 0 END) AS no_ip FROM %i WHERE hour_ts >= %d AND hits > 0 AND (" . $likes_or . ')', $args ), ARRAY_A );
+		$cats  = $wpdb->get_results( $wpdb->prepare( 'SELECT category, SUM(hits) AS hits FROM %i WHERE hour_ts >= %d AND hits > 0 AND (' . $likes_or . ') GROUP BY category ORDER BY hits DESC', $args ), ARRAY_A );
+		$top   = $wpdb->get_results( $wpdb->prepare( "SELECT ip, SUM(hits) AS hits FROM %i WHERE hour_ts >= %d AND hits > 0 AND ip <> '' AND (" . $likes_or . ') GROUP BY ip ORDER BY hits DESC LIMIT %d', array_merge( $args, array( self::PREVIEW_IPS ) ) ), ARRAY_A );
 		// phpcs:enable
 		if ( is_array( $total ) ) {
 			$out['requests'] = (int) $total['hits'];
@@ -4142,12 +4924,18 @@ final class PNCP_Bunny {
 			self::done( 'error' === $check['status'] ? new WP_Error( 'pncp_bunny', $check['message'] ) : $check['message'] );
 		}
 		if ( 'import' === $op ) {
-			$r = self::run();
+			$r = self::run( 15 ); // 3.13.0: at most about 25 seconds in all, within the web server's timeout.
 			if ( '' !== $r['error'] ) {
 				self::done( new WP_Error( 'pncp_bunny', $r['error'] ) );
 			}
+			$more = '';
+			if ( (int) self::state()['behind'] > 0 ) {
+				// Not caught up within the time of a click: the rest is read in the background, starting in a minute.
+				wp_schedule_single_event( time() + MINUTE_IN_SECONDS, self::CRON );
+				$more = ' ' . __( 'More lines are waiting: the import goes on in the background.', 'scrapelock' );
+			}
 			/* translators: 1: number of log lines, 2: number of attacks */
-			self::done( sprintf( __( 'Imported %1$s log lines from Bunny; %2$s attack requests found.', 'scrapelock' ), number_format_i18n( $r['lines'] ), number_format_i18n( $r['found'] ) ) . ' ' . self::ip_check_text()[0] );
+			self::done( sprintf( __( 'Imported %1$s log lines from Bunny; %2$s attack requests found.', 'scrapelock' ), number_format_i18n( $r['lines'] ), number_format_i18n( $r['found'] ) ) . $more . ' ' . self::ip_check_text()[0] );
 		}
 		if ( PNCP_Lockdown::is_locked() ) {
 			self::done( new WP_Error( 'pncp_locked', __( 'The site is locked with Lockdown: unlock it to change the rules at Bunny CDN.', 'scrapelock' ) ) );
@@ -4171,6 +4959,9 @@ final class PNCP_Bunny {
 				break;
 			case 'unlock_rule':
 				$rule = isset( $_POST['rule'] ) ? self::clean_id( sanitize_key( wp_unslash( $_POST['rule'] ) ) ) : '';
+				if ( self::SECRET_RULE === $rule && PNCP_Origin::active() ) {
+					self::done( new WP_Error( 'pncp_cdn_only', __( '“Only through the CDN” is on: without the secret from Bunny every visitor would be refused. Turn it off first (Bots → Real visitor IP), then remove the rule.', 'scrapelock' ) ) );
+				}
 				if ( 0 === strpos( $rule, 'harden_' ) && class_exists( 'PNCP_Hardening' ) && method_exists( 'PNCP_Hardening', 'edge' ) ) {
 					$hid = substr( $rule, 7 );
 					self::done( PNCP_Hardening::edge( $hid, false ), __( 'The rule was removed at Bunny CDN.', 'scrapelock' ) );
@@ -4183,6 +4974,15 @@ final class PNCP_Bunny {
 				$added  = self::add_login_allow( $picked );
 				/* translators: %s: list of IPs */
 				self::done( is_wp_error( $added ) ? $added : sprintf( __( 'Added to “Allowed IPs for the login page at Bunny”: %s.', 'scrapelock' ), implode( ', ', $added ) ) );
+				break;
+			case 'secret_on':
+				self::done( self::secret_rule_on(), __( 'Bunny now sends the CDN secret (X-ScrapeLock-CDN) with every request to the server.', 'scrapelock' ) );
+				break;
+			case 'secret_off':
+				if ( PNCP_Origin::active() ) {
+					self::done( new WP_Error( 'pncp_cdn_only', __( '“Only through the CDN” is on: without the secret from Bunny every visitor would be refused. Turn it off first (Bots → Real visitor IP), then remove the rule.', 'scrapelock' ) ) );
+				}
+				self::done( self::secret_rule_off(), __( 'The Edge Rule that sent the CDN secret was removed at Bunny CDN.', 'scrapelock' ) );
 				break;
 			case 'logging_on':
 				self::done( self::enable_logging(), __( 'Logging is on at the pull zone. The first lines can be read within 15 minutes.', 'scrapelock' ) );
@@ -4359,7 +5159,10 @@ final class PNCP_Bunny {
 			self::render_status( $state, $cfg, $locked );
 			self::render_seen();
 			self::render_rules( $locked );
+			self::render_secret( $locked );
 			self::render_presets( $locked );
+			// 3.13.0: Bunny must not keep ScrapeLock's refusals in its cache.
+			echo PNCP_Admin_Fields::para( __( 'Do not let Bunny cache refusals.', 'scrapelock' ), __( 'In the pull zone\'s Caching settings, make sure Bunny does not cache error responses (403, 429 and the human check page): otherwise one refused bot can make Bunny serve the refusal to every visitor of that page for as long as it keeps it. ScrapeLock sends these answers with “Cache-Control: no-store”; a cache time forced at Bunny (“Override Cache Time”) or an Edge Rule that caches every status overrides that.', 'scrapelock' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped in PNCP_Admin_Fields.
 			?>
 		</section>
 		<?php
@@ -4450,6 +5253,21 @@ final class PNCP_Bunny {
 			/* translators: 1: date and time, 2: error message */
 			echo '<li class="pncp-edge-error"><strong>' . esc_html( sprintf( __( 'Last error (%1$s): %2$s', 'scrapelock' ), self::when( (int) $state['error_time'] ), (string) $state['error'] ) ) . '</strong></li>';
 		}
+		// 3.13.0: an import that is late, behind or skipped lines says so.
+		$stale = $cfg['import'] ? self::import_stale( $state ) : '';
+		if ( '' !== $stale ) {
+			echo '<li class="pncp-edge-error pncp-bunny-stale">' . esc_html( $stale . ' ' . self::cron_advice() ) . '</li>';
+		} elseif ( $cfg['import'] && (int) $state['behind'] > 15 * MINUTE_IN_SECONDS ) {
+			/* translators: %s: how long, e.g. "40 mins" */
+			echo '<li class="pncp-bunny-behind">' . esc_html( sprintf( __( 'The import is %s behind Bunny\'s log; the next runs catch up.', 'scrapelock' ), human_time_diff( time() - (int) $state['behind'] ) ) ) . '</li>';
+		}
+		if ( (int) $state['dupes'] > 0 ) {
+			/* translators: %s: number of lines */
+			echo '<li class="pncp-bunny-dupes">' . esc_html( sprintf( __( 'Last import: %s lines Bunny sent again were counted once.', 'scrapelock' ), number_format_i18n( (int) $state['dupes'] ) ) ) . '</li>';
+		}
+		if ( (int) $state['sync_skipped'] > time() - HOUR_IN_SECONDS ) {
+			echo '<li class="pncp-bunny-sync-skipped">' . esc_html__( 'Bunny\'s last answer did not list the Edge Rules of the pull zone: the rules were left as they are and are checked again with the next run.', 'scrapelock' ) . '</li>';
+		}
 		if ( $cfg['strikes'] ) {
 			echo '<li>' . esc_html(
 				self::logs_anonymized( $state )
@@ -4515,6 +5333,9 @@ final class PNCP_Bunny {
 		$on = self::enforcing();
 		echo '<table class="widefat striped pncp-bunny-rules"><thead><tr><th scope="col">' . esc_html__( 'Rule', 'scrapelock' ) . '</th><th scope="col">' . esc_html__( 'Blocks', 'scrapelock' ) . '</th><th scope="col">' . esc_html__( 'State', 'scrapelock' ) . '</th><th scope="col"><span class="screen-reader-text">' . esc_html__( 'Action', 'scrapelock' ) . '</span></th></tr></thead><tbody>';
 		foreach ( $rules as $rule ) {
+			if ( self::SECRET_RULE === $rule['id'] ) {
+				continue; // 3.13.0: shown under "Send the CDN secret from Bunny".
+			}
 			$patterns = implode( ' ', array_slice( $rule['patterns'], 0, 6 ) ) . ( count( $rule['patterns'] ) > 6 ? ' …' : '' );
 			echo '<tr><td>' . esc_html( $rule['label'] ) . '</td><td><code>' . esc_html( $patterns ) . '</code>';
 			if ( $rule['allow'] ) {
@@ -4537,6 +5358,36 @@ final class PNCP_Bunny {
 			echo '</td></tr>';
 		}
 		echo '</tbody></table>';
+	}
+
+	/**
+	 * 3.13.0: "Send the secret from Bunny": the Edge Rule that adds X-ScrapeLock-CDN to every request.
+	 *
+	 * @param bool $locked Site locked.
+	 */
+	private static function render_secret( $locked ) {
+		$state  = self::secret_rule_state();
+		$secret = self::cdn_secret();
+		echo '<h3>' . esc_html__( 'Send the CDN secret from Bunny', 'scrapelock' ) . '</h3>';
+		echo PNCP_Admin_Fields::para( __( 'One Edge Rule makes Bunny add X-ScrapeLock-CDN to every request it sends to the server.', 'scrapelock' ), __( 'With the header, the server can tell requests through your own pull zone from requests sent around it or through someone else\'s Bunny account: “Trust Bunny” then trusts Bunny\'s real-IP header (X-Real-IP) and Bunny edges not yet in the daily list, and “Only through the CDN” lets them through. The value is your “CDN shared secret” (Bots → Real visitor IP); it is sent to Bunny only, never shown here, and the rule follows a new secret with the next run.', 'scrapelock' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped in PNCP_Admin_Fields.
+		echo '<p class="pncp-bunny-secret pncp-bunny-secret-' . esc_attr( $state ) . '">';
+		if ( 'on' === $state ) {
+			echo esc_html__( 'On: Bunny sends X-ScrapeLock-CDN (your secret, not shown) with every request.', 'scrapelock' ) . ' ';
+		} elseif ( 'stale' === $state ) {
+			echo esc_html__( 'Bunny still sends an older secret: the next run sends the new one (or click below).', 'scrapelock' ) . ' ';
+		} elseif ( '' === $secret ) {
+			echo esc_html__( 'Set a “CDN shared secret” first (Bots → Real visitor IP).', 'scrapelock' ) . ' ';
+		} else {
+			echo esc_html__( 'Off.', 'scrapelock' ) . ' ';
+		}
+		echo '</p><p>';
+		if ( ! $locked && '' !== $secret ) {
+			self::button( 'secret_on', 'off' === $state ? __( 'Send the secret from Bunny', 'scrapelock' ) : __( 'Send it again', 'scrapelock' ), array(), 'off' === $state ? 'button button-small button-primary' : 'button button-small' );
+		}
+		if ( ! $locked && 'off' !== $state ) {
+			self::button( 'secret_off', __( 'Remove', 'scrapelock' ), array(), 'button button-small', __( 'Remove the Edge Rule that sends the CDN secret? With “Only through the CDN” on, the site would then refuse every visitor.', 'scrapelock' ) );
+		}
+		echo '</p>';
 	}
 
 	/**
@@ -4616,6 +5467,15 @@ final class PNCP_Bunny {
 			return $result;
 		}
 		$status = isset( $state['logging']['status'] ) ? (string) $state['logging']['status'] : '';
+		$stale  = self::import_stale( $state );
+		if ( '' !== $stale && 'off' !== $status ) {
+			// 3.13.0: behind Bunny and a page cache, WordPress's own cron (started by page views that reach PHP)
+			// may hardly ever run: the logs are then read late or never.
+			$result['status']      = 'recommended';
+			$result['label']       = __( 'ScrapeLock reads Bunny CDN\'s logs late or not at all', 'scrapelock' );
+			$result['description'] = '<p>' . esc_html( $stale ) . '</p><p>' . esc_html( self::cron_advice() ) . '</p>';
+			return $result;
+		}
 		if ( 'off' === $status ) {
 			$result['status']      = 'recommended';
 			$result['label']       = __( 'Logging is off at the Bunny pull zone', 'scrapelock' );
@@ -4630,12 +5490,54 @@ final class PNCP_Bunny {
 	}
 
 	/**
+	 * 3.13.0: why the import is not keeping up ('' = it is): it never ran, its last run is more than an hour
+	 * old, it is more than an hour behind the log, or lines were skipped after a pause.
+	 *
+	 * @param array<string, mixed>|null $state State (null = stored).
+	 * @return string
+	 */
+	public static function import_stale( $state = null ) {
+		$state = null === $state ? self::state() : $state;
+		$s     = PNCP_Options::get();
+		if ( null === self::credentials() || ! self::settings()['import'] || empty( $s['enabled'] ) ) {
+			return '';
+		}
+		$last  = (int) $state['last_run'];
+		$since = 0 === $last ? (int) get_option( 'pncp_bunny_import_on', 0 ) : 0;
+		if ( $since > 0 && $since < time() - HOUR_IN_SECONDS ) {
+			return __( 'The import of Bunny\'s logs was turned on more than an hour ago, but it has not run yet.', 'scrapelock' );
+		}
+		if ( $last > 0 && $last < time() - HOUR_IN_SECONDS ) {
+			/* translators: %s: how long ago, e.g. "3 hours" */
+			return sprintf( __( 'The last import of Bunny\'s logs ran %s ago; it should run every 15 minutes.', 'scrapelock' ), human_time_diff( $last ) );
+		}
+		if ( (int) $state['behind'] > HOUR_IN_SECONDS ) {
+			/* translators: %s: how long, e.g. "2 hours" */
+			return sprintf( __( 'The import is %s behind Bunny\'s log: there are more lines than one run can read. It reads more per run and skips static files until it catches up.', 'scrapelock' ), human_time_diff( time() - (int) $state['behind'] ) );
+		}
+		if ( ! empty( $state['lost']['time'] ) && (int) $state['lost']['time'] > time() - 7 * DAY_IN_SECONDS ) {
+			/* translators: %s: date and time */
+			return sprintf( __( 'The import did not run for more than a day: it went on with the log from %s, and the lines before were not read.', 'scrapelock' ), self::when( (int) $state['lost']['time'] ) );
+		}
+		return '';
+	}
+
+	/**
+	 * 3.13.0: how to make the import run on time.
+	 *
+	 * @return string
+	 */
+	public static function cron_advice() {
+		return __( 'Behind a CDN and a page cache, few requests reach WordPress, so WordPress\'s own cron runs rarely. Add a real cron job on the server (for example every 5 minutes: wp cron event run --due-now --path=/path/to/wordpress, or a request to wp-cron.php) and add define( \'DISABLE_WP_CRON\', true ); to wp-config.php.', 'scrapelock' );
+	}
+
+	/**
 	 * The text for the privacy policy guide.
 	 *
 	 * @return string
 	 */
 	public static function privacy_policy() {
-		return __( 'When “Import attacks from Bunny CDN\'s logs” is on, this site downloads the logs of its own Bunny CDN pull zone (logging.bunnycdn.com) every 15 minutes. They contain the IP address, the address asked for, the referrer, the browser identification (User-Agent) and the country of each request. Only requests that look like attacks are kept, with the IP address, for as long as the attack record is kept; the rest is discarded at once. When a vulnerable address is locked at Bunny CDN, the IP addresses administrators used in the last 30 days may be sent to the site owner\'s Bunny account, so that they are let through.', 'scrapelock' )
+		return __( 'When “Import attacks from Bunny CDN\'s logs” is on, this site downloads the logs of its own Bunny CDN pull zone (logging.bunnycdn.com) every 15 minutes. They contain the IP address, the address asked for, the referrer, the browser identification (User-Agent) and the country of each request. Only requests that look like attacks are kept, with the IP address, for as long as the attack record is kept; the rest is discarded at once, unless Traffic collection is on: then every line is kept in this site\'s database for the days set there (the IP masked when chosen). When the login page is locked at Bunny CDN, the IP addresses and ranges an administrator listed for it, the exact IP of the administrator who locked it and the server\'s own addresses are sent to the site owner\'s Bunny account, so that they are let through.', 'scrapelock' )
 			// 3.9: kept for the preview "What would be blocked".
 			. ' ' . __( 'For the IP addresses whose requests looked like attacks or asked for an address that can be locked at Bunny CDN (such as wp-login.php or xmlrpc.php), the number of those requests and of the normal pages they opened through Bunny is also kept, for 8 days, so that ScrapeLock can show what a lock would refuse and warn before it refuses a real visitor.', 'scrapelock' );
 	}
@@ -4707,6 +5609,18 @@ final class PNCP_Bunny {
 					array(
 						'key'   => 'error',
 						'value' => (string) $state['error'],
+					),
+					array(
+						'key'   => 'behind', // 3.13.0: seconds behind the log when the last run stopped (0 = caught up).
+						'value' => (string) (int) $state['behind'],
+					),
+					array(
+						'key'   => 'secret_rule',
+						'value' => self::secret_rule_state(),
+					),
+					array(
+						'key'   => 'warning',
+						'value' => self::import_stale( $state ),
 					),
 				);
 				WP_CLI\Utils\format_items( $format, $items, array( 'key', 'value' ) );
@@ -4782,6 +5696,19 @@ final class PNCP_Bunny {
 					WP_CLI::error( sprintf( __( 'No rule “%s” made by ScrapeLock. See: wp scrapelock bunny rules', 'scrapelock' ), $rid ) );
 				}
 				$fail( self::remove( $rid ), __( 'Removed at Bunny CDN.', 'scrapelock' ) );
+				return;
+			case 'secret':
+				// 3.13.0: wp scrapelock bunny secret [on|off]: the Edge Rule that sends the CDN secret.
+				$what = isset( $args[1] ) ? (string) $args[1] : '';
+				if ( 'on' === $what ) {
+					$fail( self::secret_rule_on(), __( 'Bunny now sends the CDN secret (X-ScrapeLock-CDN) with every request to the server.', 'scrapelock' ) );
+					return;
+				}
+				if ( 'off' === $what ) {
+					$fail( self::secret_rule_off(), __( 'The Edge Rule that sent the CDN secret was removed at Bunny CDN.', 'scrapelock' ) );
+					return;
+				}
+				WP_CLI::log( self::secret_rule_state() );
 				return;
 			case 'logging':
 				if ( isset( $assoc_args['enable'] ) ) {

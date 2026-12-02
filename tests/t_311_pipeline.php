@@ -290,24 +290,29 @@ as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $other_ip ) );
 t( 'A1: a range wider than /8 from the filter is ignored', '403 no_browser' === verdict(), verdict() );
 remove_filter( 'pncp_server_ips', $extra );
 
-// Learned: the site signs its requests to its own address; the address a signed request comes from is kept.
+// Learned: the site signs its requests to its own address (3.13.0: X-ScrapeLock-Sig only); the address its
+// signed request was seen leaving from (seen(), the sending side) is kept.
 $args = PNCP_Server_Ips::sign( array( 'headers' => array() ), home_url( '/' ) );
-t( 'A1: requests to the site\'s own address are signed', isset( $args['headers'][ PNCP_Server_Ips::HEADER ] ) && preg_match( '/^\d+\.[0-9a-f]{40}$/', $args['headers'][ PNCP_Server_Ips::HEADER ] ) );
+t( 'A1: requests to the site\'s own address are signed (X-ScrapeLock-Sig, not the 3.11 header)', isset( $args['headers'][ PNCP_Server_Ips::SIG_HEADER ] ) && ! isset( $args['headers'][ PNCP_Server_Ips::HEADER ] ) );
 $other = PNCP_Server_Ips::sign( array( 'headers' => array() ), 'https://example.com/' );
-t( 'A1: requests to other sites are not signed', ! isset( $other['headers'][ PNCP_Server_Ips::HEADER ] ) );
-$token = $args['headers'][ PNCP_Server_Ips::HEADER ];
+t( 'A1: requests to other sites are not signed', ! isset( $other['headers'][ PNCP_Server_Ips::SIG_HEADER ] ) && ! isset( $other['headers'][ PNCP_Server_Ips::HEADER ] ) );
+$token = $args['headers'][ PNCP_Server_Ips::SIG_HEADER ];
+$time  = time();
+$old   = $time . '.' . substr( hash_hmac( 'sha256', 'pncp-self|' . $time, (string) get_option( PNCP_Server_Ips::KEY_OPTION ) ), 0, 40 );
 $learn = '203.0.113.12';
-as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SELF' => 'x' . $token ) );
+as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SIG' => 'x' . $token ) );
 t( 'A1: a wrong signature teaches nothing (403)', '403 no_browser' === verdict() && ! in_array( $learn, PNCP_Server_Ips::stored_ips(), true ), verdict() );
-list( $time, $mac ) = explode( '.', $token );
-as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SELF' => ( (int) $time - 3600 ) . '.' . $mac ) );
-t( 'A1: an old signature (an hour) teaches nothing', '403 no_browser' === verdict(), verdict() );
-as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SELF' => $token ) );
-t( 'A1: a signed request of the site passes and its address is learned', 'pass' === verdict() && in_array( $learn, PNCP_Server_Ips::stored_ips(), true ), verdict() );
+as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SELF' => $old ) );
+t( 'A1: 3.13.0: a valid 3.11 token (X-ScrapeLock-Self) passes nothing and teaches nothing', '403 no_browser' === verdict() && ! in_array( $learn, PNCP_Server_Ips::stored_ips(), true ), verdict() );
+PNCP_Server_Ips::forget();
+as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn, 'HTTP_X_SCRAPELOCK_SIG' => $token ) );
+t( 'A1: a signed request of the site passes', 'pass' === verdict(), verdict() );
+PNCP_Server_Ips::note_outbound( $learn ); // What seen() does with the answer, in the request that sent it.
 as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => $learn ) );
-t( 'A1: then the learned address passes without the signature', 'pass' === verdict(), verdict() );
-as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => '104.16.0.9', 'HTTP_X_SCRAPELOCK_SELF' => $token ) );
-t( 'A1: a CDN address is never learned', ! in_array( '104.16.0.9', PNCP_Server_Ips::stored_ips(), true ) );
+t( 'A1: then the learned address passes without the signature', 'pass' === verdict() && in_array( $learn, PNCP_Server_Ips::stored_ips(), true ), verdict() );
+PNCP_Server_Ips::forget();
+as_request( '127.0.0.1', $wp_ua, array( 'HTTP_X_REAL_IP' => '104.16.0.9', 'HTTP_X_SCRAPELOCK_SIG' => PNCP_Server_Ips::sig_token( 'GET', home_url( '/' ) ) ) );
+t( 'A1: a CDN address is never learned', 'pass' === verdict() && ! in_array( '104.16.0.9', PNCP_Server_Ips::stored_ips(), true ) );
 $c = PNCP_Precheck::config();
 t( 'A1: the pre-cache check\'s configuration carries the server addresses', isset( $c['self_ips'][0][ $learn ] ), wp_json_encode( $c['self_ips'] ) );
 

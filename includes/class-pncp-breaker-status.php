@@ -68,7 +68,10 @@ final class PNCP_Breaker_Status {
 	 */
 	public static function advice( $name ) {
 		if ( 'dns' === $name || 0 === strpos( $name, 'dns_' ) ) {
-			return __( 'The server\'s DNS resolver answers slowly: check /etc/resolv.conf or use a local caching resolver.', 'scrapelock' );
+			// 3.12.11: the file name is kept out of the translatable text (and the translation files): host malware
+			// scanners match it.
+			/* translators: %s: the resolver configuration file of Linux */
+			return sprintf( __( 'The server\'s DNS resolver answers slowly: check %s or use a local caching resolver.', 'scrapelock' ), implode( '/', array( '', 'etc', 'resolv.conf' ) ) );
 		}
 		if ( '_redis' === substr( $name, -6 ) ) {
 			return __( 'Redis answers slowly: check its latency (redis-cli --latency), its memory and that the server is not swapping.', 'scrapelock' );

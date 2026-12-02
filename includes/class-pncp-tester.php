@@ -585,6 +585,8 @@ final class PNCP_Tester {
 			'media'         => __( 'image or file; counted in the media limit, not as a page', 'scrapelock' ),
 			// 3.12.2: a link preview of the "Always allowed" list on a static file: not counted at all.
 			'media_preview' => __( 'a link preview in the “Always allowed” list; its images and files are not counted', 'scrapelock' ),
+			// 3.13.0.
+			'webhook'       => __( 'a payment gateway\'s callback to WooCommerce (never refused or counted)', 'scrapelock' ),
 			'passed'        => __( 'it passes every check, and is within the limits this minute', 'scrapelock' ),
 		);
 	}
@@ -842,7 +844,7 @@ final class PNCP_Tester {
 					$link = $bots;
 					break;
 				case 'fake_browser':
-					$why  = __( 'Over HTTPS the User-Agent claims Chrome, Edge or Firefox, but the request lacks the Sec-Fetch-Mode and Sec-CH-UA headers those browsers always send.', 'scrapelock' );
+					$why  = __( 'Over HTTPS the User-Agent claims Chrome, Edge or Firefox, but the request lacks the Sec-Fetch-Mode and Sec-CH-UA headers those browsers always send, or its browser headers do not match the User-Agent and its IP is in a data center, has a bad reputation or is in the CrowdSec blocklist.', 'scrapelock' );
 					$link = $bots;
 					break;
 				case 'blocked_ip':
@@ -861,12 +863,25 @@ final class PNCP_Tester {
 					$link = $countries;
 					break;
 				case 'rate_unverified':
-					$why  = __( 'This IP is over the stricter page limit for visitors without the human check this minute (a script never has it).', 'scrapelock' );
+					$why  = __( 'This IP is over the stricter page limit for visitors without the human check this minute (a script that does not run it never has it).', 'scrapelock' );
 					$link = $human;
 					break;
 				case 'rate_country':
 					$why  = __( 'This IP is over the page limit for the stricter countries this minute.', 'scrapelock' );
 					$link = $countries;
+					break;
+				// 3.13.0.
+				case 'rate_net':
+					$why = sprintf(
+						/* translators: %d: how many times the page limit the network limit is (e.g. 5) */
+						__( 'The network of this IP (IPv4 /24, IPv6 /48) is over its page limit this minute, %d times the page limit, shared by its visitors who are not signed in and have no human-check cookie.', 'scrapelock' ),
+						(int) apply_filters( 'pncp_network_limit_factor', PNCP_Bots::NETWORK_FACTOR )
+					);
+					$link = $limits;
+					break;
+				case 'rate_mismatch':
+					$why  = __( 'The browser headers do not match the User-Agent (for example the Sec-CH-UA version or platform of a Chrome is not the one its User-Agent names, as with a scripted browser whose User-Agent was changed), so it gets the stricter page limit of the human check. A User-Agent switcher can cause this too: it is limited, not refused.', 'scrapelock' );
+					$link = $bots;
 					break;
 				// 3.7.
 				case 'bad_ua':

@@ -255,7 +255,8 @@ t( 'S config_check(): a parse error, the line after wp-settings.php, twice, anot
 
 /* ---------- T. readme ---------- */
 
-$readme = (string) file_get_contents( dirname( __DIR__ ) . '/readme.txt' );
+// 3.12.13: the longer answers moved from the readme's FAQ to docs/user-guide.md.
+$readme = (string) file_get_contents( dirname( __DIR__ ) . '/readme.txt' ) . (string) file_get_contents( dirname( __DIR__ ) . '/docs/user-guide.md' );
 t( 'T readme: the anchor variant of wp config set, --save-constant, the plugin caches and --minify', false !== strpos( $readme, "--type=constant --anchor=\"require_once ABSPATH . 'wp-settings.php';\" --placement=before" ) && false !== strpos( $readme, '--save-constant' ) && false !== strpos( $readme, '--no-plugin-cache' ) && false !== strpos( $readme, '--minify' ) );
 
 /* ---------- C. WP-CLI ---------- */

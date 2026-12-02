@@ -31,6 +31,8 @@ final class PNCP_Admin_Fields {
 			'rate_limit_datacenter'   => true,
 			'ipv6_wide'               => true,
 			'list_excerpts'           => true,
+			'block_author_archives'   => true, // 3.13.0: themes with author pages.
+			'hotlink_originals'       => true, // 3.13.0: direct links to originals from apps and emails.
 			'cdn_only'                => true,
 			'watermark_products'      => true,
 			'hide_rest_discovery'     => true,

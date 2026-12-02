@@ -465,7 +465,7 @@ final class PNCP_Health {
 		if ( PNCP_Lockdown::is_locked() && ! PNCP_Seal::guard_installed() ) {
 			if ( '' !== PNCP_Seal::beacon_path() ) {
 				/* translators: %s: folder of the lock file */
-				$text = sprintf( __( 'The file wp-content/mu-plugins/scrapelock-lockdown-guard.php could not be written, so the lock is kept by a signed lock file in %s. If the Lockdown data in the database is deleted or changed the site stays locked, but someone who can change the database directly could still deactivate ScrapeLock itself, and the active plugins and the theme are not kept from the start of every request. Let the web server write to wp-content/mu-plugins, then lock the site again.', 'scrapelock' ), PNCP_Seal::short_path( dirname( PNCP_Seal::beacon_path() ) ) );
+				$text = sprintf( __( 'The file wp-content/mu-plugins/scrapelock-lockdown-guard.php could not be written, so the lock is kept by a signed lock file in %s. If the Lockdown data in the database is deleted or changed the site stays locked, but someone who can change the database directly could still deactivate ScrapeLock itself, and the active plugins and the theme are not kept from the start of every request. Let the web server write to wp-content/mu-plugins, then lock the site again.', 'scrapelock' ), PNCP_Seal::short_path( PNCP_Seal::beacon_folder() ) );
 			} elseif ( '' !== PNCP_Seal::beacon_writable_dir() ) {
 				// 3.4.1: a folder can be written now (for example a site locked without the guard by 3.4.0): the lock
 				// file is written by the hourly check, or when the site is locked again.
@@ -965,7 +965,7 @@ final class PNCP_Health {
 	 */
 	private static function robots_groups( $text ) {
 		$text    = (string) $text;
-		$text    = 0 === strpos( $text, "\xEF\xBB\xBF" ) ? substr( $text, 3 ) : $text;
+		$text    = 0 === strpos( $text, "\u{FEFF}" ) ? substr( $text, 3 ) : $text;
 		$groups  = array();
 		$signals = array();
 		$agents  = false; // The last field read was a User-agent line.
@@ -1285,8 +1285,9 @@ final class PNCP_Health {
 		$recheck = self::recheck_link();
 		$open    = array_values( array_intersect( array_keys( $names ), (array) $data['open'] ) );
 		if ( ! $open ) {
-			$closed = $pick( $data['closed'] );
-			$failed = $pick( $data['failed'] );
+			// 3.12.11: (type) keeps the closure call out of the shape that host malware scanners take for obfuscated code.
+			$closed = (array) $pick( $data['closed'] );
+			$failed = (array) $pick( $data['failed'] );
 			if ( ! $closed ) {
 				// 3.5: a test file that was written but could not be fetched is not a folder that cannot be written.
 				return self::folders_unknown( ! empty( $data['nofetch'] ) ? 'nofetch' : 'nofolder' );

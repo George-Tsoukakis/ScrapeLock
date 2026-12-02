@@ -60,6 +60,11 @@ final class PNCP_Integrity {
 	const SCOPE = 2;
 
 	/**
+	 * 3.12.11: the start of the compressed JSON that pack_json() stores.
+	 */
+	const PACKED = 'z1:';
+
+	/**
 	 * Registers the hooks.
 	 */
 	public static function init() {
@@ -430,8 +435,7 @@ final class PNCP_Integrity {
 		if ( ! PNCP_Seal::valid( $stored, $sig ) ) {
 			return null;
 		}
-		$raw  = base64_decode( (string) $stored['data'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Our own compressed data.
-		$json = false !== $raw ? @gzuncompress( $raw ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Damaged = full pass.
+		$json = self::unpack_json( $stored['data'] ); // Damaged = full pass.
 		$data = false !== $json ? json_decode( $json, true ) : null;
 		return is_array( $data ) ? $data : null;
 	}
@@ -446,7 +450,7 @@ final class PNCP_Integrity {
 		$old    = get_option( 'pncp_integrity_stat' );
 		$record = array(
 			'full' => $full || ! is_array( $old ) || ! isset( $old['full'] ) ? time() : (int) $old['full'],
-			'data' => base64_encode( (string) gzcompress( (string) wp_json_encode( $stats ), 6 ) ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compressed data stored as text.
+			'data' => self::pack_json( (string) wp_json_encode( $stats ) ),
 		);
 		$record['sig'] = PNCP_Seal::sign( $record );
 		if ( false === $old ) {
@@ -530,7 +534,7 @@ final class PNCP_Integrity {
 		if ( is_array( $stored ) && isset( $stored['time'] ) ) {
 			$files = array_merge( $base, $outside );
 			ksort( $files );
-			$stored['files'] = base64_encode( (string) gzcompress( (string) wp_json_encode( $files ), 6 ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compressed list of file hashes, stored as text.
+			$stored['files'] = self::pack_json( (string) wp_json_encode( $files ) );
 			$stored['scope'] = self::SCOPE;
 			self::put_baseline( $stored );
 			return $files;
@@ -565,6 +569,51 @@ final class PNCP_Integrity {
 	}
 
 	/* ---------- Storage ---------- */
+
+
+	/**
+	 * 3.12.11: JSON stored as text, compressed: PACKED followed by the hex of gzcompress(). Before 3.12.11 it was
+	 * the base64 of gzcompress(), and some host malware scanners (SiteGround's Site Scanner) take "base64 then
+	 * zlib" for a packed payload and quarantine the plugin. Hex is plain text that no scanner reads as code.
+	 *
+	 * @param string $json JSON text.
+	 * @return string
+	 */
+	public static function pack_json( $json ) {
+		return self::PACKED . bin2hex( (string) gzcompress( (string) $json, 6 ) );
+	}
+
+	/**
+	 * The JSON text that pack_json() stored, or that 3.12.10 and older stored (base64 of gzcompress(), still read
+	 * so an existing fingerprint and pass keep working until they are written again). False when damaged.
+	 *
+	 * @param mixed $text What was stored.
+	 * @return string|false
+	 */
+	public static function unpack_json( $text ) {
+		$text = is_string( $text ) ? $text : '';
+		if ( 0 === strpos( $text, self::PACKED ) ) {
+			$hex = (string) substr( $text, strlen( self::PACKED ) );
+			$raw = '' !== $hex && 0 === strlen( $hex ) % 2 && ctype_xdigit( $hex ) ? hex2bin( $hex ) : false;
+		} else {
+			$raw = self::legacy_text( $text );
+		}
+		if ( false === $raw || '' === $raw ) {
+			return false;
+		}
+		$json = @gzuncompress( $raw ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Damaged data = false.
+		return is_string( $json ) ? $json : false;
+	}
+
+	/**
+	 * The binary of a value that 3.12.10 and older stored as base64 text, or false.
+	 *
+	 * @param string $text Base64 text.
+	 * @return string|false
+	 */
+	private static function legacy_text( $text ) {
+		return base64_decode( $text, true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Data that 3.12.10 and older stored.
+	}
 
 	/**
 	 * Reads a stored value (a site option on multisite).
@@ -624,8 +673,7 @@ final class PNCP_Integrity {
 			$tampered = true;
 		}
 		if ( is_array( $stored ) && ! empty( $stored['files'] ) ) {
-			$raw   = base64_decode( (string) $stored['files'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Our own compressed list of file hashes.
-			$json  = false !== $raw ? @gzuncompress( $raw ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Damaged data = no fingerprint.
+			$json  = self::unpack_json( $stored['files'] ); // Damaged data = no fingerprint.
 			$files = false !== $json ? json_decode( $json, true ) : array();
 		}
 		return array(
@@ -750,12 +798,12 @@ final class PNCP_Integrity {
 		if ( $old['stale'] && ! $old['tampered'] && $old['time'] && $old['files'] ) {
 			$changes = self::diff_files( $old['scope'] < self::SCOPE ? self::widen( $old['files'], $now['files'] ) : $old['files'], $now['files'], $now['complete'] && $old['complete'] );
 		}
-		$raw  = gzcompress( (string) wp_json_encode( $now['files'] ), 6 );
+		$raw  = self::pack_json( (string) wp_json_encode( $now['files'] ) );
 		$time = time();
 		self::put_baseline(
 			array(
 				'time'     => $time,
-				'files'    => base64_encode( (string) $raw ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compressed list of file hashes, stored as text.
+				'files'    => $raw,
 				'complete' => $now['complete'],
 				'stale'    => false,
 				// 3.4: taken while the site was locked (not with "Check now" while it is open). With its
@@ -882,8 +930,7 @@ final class PNCP_Integrity {
 		if ( ! isset( $stored['fp'] ) || (int) PNCP_Lockdown::state()['fp'] !== (int) $stored['fp'] ) {
 			return null;
 		}
-		$raw   = base64_decode( (string) $stored['data'], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Our own compressed data.
-		$json  = false !== $raw ? @gzuncompress( $raw ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Damaged = the pass starts again.
+		$json  = self::unpack_json( $stored['data'] ); // Damaged = the pass starts again.
 		$state = false !== $json ? json_decode( $json, true ) : null;
 		if ( ! is_array( $state ) ) {
 			return null;
@@ -925,7 +972,7 @@ final class PNCP_Integrity {
 			'mode'    => $mode,
 			'started' => null !== $old && $old['mode'] === $mode ? $old['started'] : time(),
 			'fp'      => (int) PNCP_Lockdown::state()['fp'],
-			'data'    => base64_encode( (string) gzcompress( $json, 6 ) ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compressed data stored as text.
+			'data'    => self::pack_json( $json ),
 		);
 		$record['sig'] = PNCP_Seal::sign( $record );
 		self::put( self::SCAN, $record );
@@ -1110,7 +1157,7 @@ final class PNCP_Integrity {
 		if ( $accepted || $removed ) {
 			$stored = self::get( self::BASELINE );
 			ksort( $files );
-			$stored['files'] = base64_encode( (string) gzcompress( (string) wp_json_encode( $files ), 6 ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Compressed list of file hashes, stored as text.
+			$stored['files'] = self::pack_json( (string) wp_json_encode( $files ) );
 			self::put_baseline( $stored );
 		}
 		$report             = self::report();

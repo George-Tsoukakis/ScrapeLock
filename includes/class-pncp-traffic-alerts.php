@@ -591,9 +591,7 @@ final class PNCP_Traffic_Alerts {
 			foreach ( PNCP_Traffic_Ua::FAMILIES as $fam ) {
 				$keys[] = PNCP_Traffic::hash( $hash . '|' . $fam );
 			}
-			$in = implode( ', ', array_fill( 0, count( $keys ), '%s' ) );
-			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Placeholders only.
-			$r = PNCP_Traffic::rows( $wpdb->prepare( "SELECT 1 AS x FROM %i WHERE dim = %s AND k IN ({$in}) AND day >= %d AND day < %d LIMIT 1", array_merge( array( PNCP_Traffic::table( 'day' ), 'ua' ), $keys, array( PNCP_Traffic::day_start( $from ), min( $floor, $to ) ) ) ) );
+			$r = PNCP_Traffic::rows( $wpdb->prepare( 'SELECT 1 AS x FROM %i WHERE dim = %s AND k IN (' . implode( ', ', array_fill( 0, count( $keys ), '%s' ) ) . ') AND day >= %d AND day < %d LIMIT 1', array_merge( array( PNCP_Traffic::table( 'day' ), 'ua' ), $keys, array( PNCP_Traffic::day_start( $from ), min( $floor, $to ) ) ) ) );
 			if ( $r ) {
 				return true;
 			}
