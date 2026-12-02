@@ -511,13 +511,21 @@ final class PNCP_Precheck_Runtime {
 				$own                 = (int) $c['human']['limit'];
 				$c['human']['limit'] = $own > 0 ? min( $own, (int) $e['human'] ) : (int) $e['human'];
 			}
+			// 3.13.0: the headless / fake-browser checks and the refusal of fake search engines, which Emergency
+			// Mode turns on.
+			if ( ! empty( $e['headless'] ) ) {
+				$c['headless'] = true;
+			}
+			if ( ! empty( $e['fake_crawlers'] ) ) {
+				$c['fake_crawlers'] = true;
+			}
 		}
 		// 3.12.1: the site's own request, signed by WordPress (PNCP_Server_Ips::sig_ok()): from any address, before
 		// "Only through the CDN" and every other check (Vulnerable points, Site Health, the Stealth test).
 		if ( self::self_signed( $c, $now ) ) {
 			// 3.12.9: WordPress (from WP-CLI) asks this PHP to take the new configuration and queued ban changes into
 			// its APCu (PNCP_Precheck::push_web()). Answered here, before WordPress loads.
-			if ( isset( $_GET['pncp_precheck_sync'] ) && 'POST' === self::method() ) {
+			if ( 'POST' === self::method() && self::in_query( 'pncp_precheck_sync' ) ) {
 				self::serve_sync( $c );
 			}
 			if ( ! headers_sent() ) {
@@ -554,6 +562,11 @@ final class PNCP_Precheck_Runtime {
 		if ( $per_ip && self::in_any( $ip, $c['block'] ) ) {
 			return array( 403, 'blocked_ip', $ip );
 		}
+		// 3.13.0: a payment gateway's callback to WooCommerce (?wc-api=…, /wc-api/…; PNCP_Bots::is_payment_webhook()):
+		// never refused or counted here. WooCommerce answers it and stops, so it never gets a page.
+		if ( self::is_webhook( $c ) ) {
+			return null;
+		}
 
 		// Search engines: Google and Bing are verified with their official lists. The others (Applebot,
 		// YandexBot) are verified with DNS by the normal check, so they are left to it.
@@ -562,13 +575,21 @@ final class PNCP_Precheck_Runtime {
 		// limit of its own (below) instead of none.
 		$ua         = isset( $_SERVER['HTTP_USER_AGENT'] ) ? strtolower( (string) $_SERVER['HTTP_USER_AGENT'] ) : '';
 		$unverified = false;
+		$claimed    = false;
 		foreach ( $c['crawlers'] as $i => $crawler ) {
 			if ( self::ua_in( $ua, $crawler['ua'] ) ) {
-				$ips = true === $crawler['ips'] ? self::crawler_set( $c, $i ) : $crawler['ips'];
+				$claimed = true;
+				$ips     = true === $crawler['ips'] ? self::crawler_set( $c, $i ) : $crawler['ips'];
 				if ( null === $ips ) {
 					$unverified = true;
 				} elseif ( self::in_any( $ip, $ips ) ) {
 					return null;
+				} elseif ( $per_ip && ! empty( $c['fake_crawlers'] ) && ! empty( $crawler['fresh'] ) ) {
+					// 3.13.0: Google or Bing from an address outside its official list, while that list is loaded and
+					// fresh (PNCP_Precheck::config()): a fake one, refused as the normal check refuses it. Before, it
+					// was only counted, so a fake Googlebot read every cached page within the page limit. Without a
+					// list (or with an old one) it is still left to the normal check, which also asks the DNS.
+					return array( 403, 'fake_crawler', $ip );
 				}
 				break; // Claims to be Google / Bing from another address: counted like everyone else.
 			}
@@ -581,11 +602,16 @@ final class PNCP_Precheck_Runtime {
 		}
 		// 3.4.3: the bot list (and an empty User-Agent), as the normal check, unless "always allowed".
 		$allowed = self::ua_allowed( $c, $ua, $ip, $reliable );
+		// 3.13.0: and whether an address confirms it (an entry pinned to IPs, an allowed AI search bot, a link preview
+		// from its operator's network), as PNCP_Bots::check(): a User-Agent alone still skips the bot list, but not
+		// the headless / fake-browser checks or the human check's stricter limit.
+		$strong = $allowed && self::ua_pinned( $c, $ua, $ip, $reliable );
 		// 3.11: /.well-known/*, as the normal check: its services count as allowed there, and no User-Agent is no
 		// reason to refuse it; nor from an address on Google's or Apple's official lists.
 		$well_known = self::is_well_known( $c );
 		if ( ! $allowed && $well_known && '' !== $ua && ! empty( $c['wk_agents'] ) && self::ua_in( $ua, array_filter( array_map( 'strval', (array) $c['wk_agents'] ) ) ) ) {
 			$allowed = true;
+			$strong  = true; // 3.13.0: as before, never the human check's stricter limit there.
 		}
 		if ( ! $allowed ) {
 			if ( '' === trim( $ua ) && ! empty( $c['empty_ua'] ) && ! $well_known && ! ( $per_ip && self::official_ip( $c, $ip ) ) ) {
@@ -593,6 +619,25 @@ final class PNCP_Precheck_Runtime {
 			}
 			if ( '' !== $ua && ! empty( $c['bots'] ) && self::ua_listed( $ua, (array) $c['bots'] ) ) {
 				return array( 403, 'bot_ua', $ip );
+			}
+		}
+		// 3.13.0: headless and fake browsers, as the normal check (PNCP_Bots::fake_browser(), header_mismatch()):
+		// HeadlessChrome in Sec-CH-UA, or a Chrome / Firefox 90+ over HTTPS without any of its headers, is refused; a
+		// header that does not fit the User-Agent gets the stricter limit below ($mismatch). Page views only (GET /
+		// HEAD), not for a claimed search engine, a feed, a static file, /.well-known/ or a login cookie, nor from an
+		// address on Google's or Apple's official lists: the normal check decides those.
+		$mismatch = '';
+		if ( ! empty( $c['headless'] ) && ( ! $allowed || ! $strong ) && ! $claimed && ! $well_known && self::countable() && ! self::login_cookie() && ! self::is_feed() && ! ( isset( $c['media'] ) && is_array( $c['media'] ) && self::is_media( $c ) ) ) {
+			$raw      = isset( $_SERVER['HTTP_USER_AGENT'] ) ? (string) $_SERVER['HTTP_USER_AGENT'] : '';
+			$https    = self::https( $c );
+			$fake     = self::fake_browser( $raw, $https );
+			$mismatch = '' === $fake ? self::header_mismatch( $raw, self::request_headers(), $https ) : '';
+			if ( ( '' !== $fake || '' !== $mismatch ) && $per_ip && self::official_ip( $c, $ip ) ) {
+				$fake     = '';
+				$mismatch = '';
+			}
+			if ( '' !== $fake ) {
+				return array( 403, $fake, $ip );
 			}
 		}
 		if ( ! $per_ip ) {
@@ -661,8 +706,19 @@ final class PNCP_Precheck_Runtime {
 			}
 		}
 		// 3.4.3: the human check's stricter limit for visitors without its cookie, as in the normal check.
-		$human = isset( $c['human'] ) && is_array( $c['human'] ) ? (int) $c['human']['limit'] : 0;
-		if ( $human > 0 && ! $allowed && ! self::human_ok( $c, $ip, $bankey ) ) {
+		// 3.13.0: also for an "always allowed" User-Agent that no address confirms.
+		$human    = isset( $c['human'] ) && is_array( $c['human'] ) ? (int) $c['human']['limit'] : 0;
+		$human_ok = self::human_ok( $c, $ip, $bankey );
+		// 3.13.0: browser headers that do not fit the User-Agent: the human check's stricter limit (or the
+		// configuration's "mismatch" limit), also with its cookie, never a violation (as the normal check). One
+		// counter: not on top of the human check's own one.
+		if ( '' !== $mismatch && ! ( $human > 0 && ! $human_ok ) ) {
+			$cap = $human > 0 ? $human : ( isset( $c['mismatch'] ) ? (int) $c['mismatch'] : 0 );
+			if ( $cap > 0 && self::hit( $c, $bankey . '|mismatch', $now, $ip ) > $cap ) {
+				return array( 429, 'rate_mismatch', $ip );
+			}
+		}
+		if ( $human > 0 && ( ! $allowed || ! $strong ) && ! $human_ok ) {
 			$unv = self::hit( $c, $bankey . '|unverified', $now, $ip );
 			if ( $unv > $human ) {
 				// 3.6.1: no violation for an IP that may be spoofed, or for a count shared by a network (as the normal check).
@@ -676,6 +732,16 @@ final class PNCP_Precheck_Runtime {
 		}
 		$count = self::hit( $c, $bankey, $now, $ip );
 		if ( $count <= $limit ) {
+			// 3.13.0: the whole network (IPv4 /24, IPv6 /48) at "net_factor" times the page limit, for visitors
+			// without the human-check cookie (logged-in cookies were counted above), as the normal check. One counter
+			// more per page; no violation.
+			$factor = isset( $c['net_factor'] ) ? (int) $c['net_factor'] : 0;
+			if ( $factor > 0 && ! $strong && ! $human_ok ) {
+				$net = self::network_key( $ip );
+				if ( '' !== $net && self::hit( $c, 'net|' . $net, $now ) > max( $factor * $limit, isset( $c['net_min'] ) ? (int) $c['net_min'] : 0 ) ) {
+					return array( 429, 'rate_net', $ip );
+				}
+			}
 			return null;
 		}
 		// One "violation" per minute over the limit, as in the normal check; enough of them = a ban. Not in
@@ -866,6 +932,20 @@ final class PNCP_Precheck_Runtime {
 	}
 
 	/**
+	 * 3.12.13: is a name in the query string of the request address? Read from REQUEST_URI, as the other checks
+	 * here do (this runs before WordPress: no form, so no nonce; the request is signed instead).
+	 *
+	 * @param string $name Name.
+	 * @return bool
+	 */
+	private static function in_query( $name ) {
+		$uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '/';
+		$args = array();
+		parse_str( (string) parse_url( $uri, PHP_URL_QUERY ), $args );
+		return isset( $args[ $name ] );
+	}
+
+	/**
 	 * The request method.
 	 *
 	 * @return string
@@ -1048,7 +1128,43 @@ final class PNCP_Precheck_Runtime {
 				$ip = $candidate;
 			}
 		}
+		// 3.13.0: Bunny's marks from an address that is not in the edge list, as in PNCP_Ip::client_ip(): unreliable
+		// (no violation, no ban), never trusted for that.
+		if ( $reliable && $ip === $remote && '' !== $remote && self::bunny_marks() && ! self::trusted( $remote, $c ) && ! self::is_cdn( $remote, $c )
+			&& filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) && ! self::named_visitor( $remote ) ) {
+			$reliable = false;
+		}
 		return $ip;
+	}
+
+	/**
+	 * 3.13.0: is the address the visitor X-Real-IP or X-Forwarded-For names (a web server that replaced REMOTE_ADDR
+	 * itself, as PNCP_Ip::unlisted_bunny_edge())?
+	 *
+	 * @param string $remote REMOTE_ADDR.
+	 * @return bool
+	 */
+	public static function named_visitor( $remote ) {
+		foreach ( array( 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR' ) as $header ) {
+			if ( ! empty( $_SERVER[ $header ] ) ) {
+				foreach ( explode( ',', (string) $_SERVER[ $header ] ) as $named ) {
+					if ( self::normalize_ip( trim( $named ) ) === $remote ) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 3.13.0: does the request carry Bunny's marks (CDN-ServerId, Via: BunnyCDN)? Anyone can send them: they only
+	 * ever make an address less trusted, or (with the CDN secret) let this site's own pull zone in.
+	 *
+	 * @return bool
+	 */
+	public static function bunny_marks() {
+		return ! empty( $_SERVER['HTTP_CDN_SERVERID'] ) || ( isset( $_SERVER['HTTP_VIA'] ) && false !== stripos( (string) $_SERVER['HTTP_VIA'], 'BunnyCDN' ) );
 	}
 
 	/**
@@ -1164,6 +1280,11 @@ final class PNCP_Precheck_Runtime {
 			}
 			if ( ! self::cdn_trust_ok( $c ) ) {
 				return false;
+			}
+			// 3.13.0: a Bunny edge not in the list yet, with the CDN secret (as PNCP_Ip::is_trusted_proxy()).
+			if ( ! empty( $c['proxies_cdn']['bunny'] ) && ! empty( $c['cdn_secret_hash'] ) && isset( $_SERVER['REMOTE_ADDR'] ) && self::normalize_ip( (string) $_SERVER['REMOTE_ADDR'] ) === $ip && self::bunny_marks()
+				&& filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+				return true;
 			}
 			return ( ! empty( $c['proxies_cdn']['cf'] ) && self::in_any( $ip, $c['cdn_cf'] ) ) || ( ! empty( $c['proxies_cdn']['bunny'] ) && self::in_any( $ip, $c['cdn_bunny'] ) );
 		}
@@ -1386,7 +1507,11 @@ final class PNCP_Precheck_Runtime {
 		$valid = false;
 		foreach ( $hosts as $one ) {
 			foreach ( 'GET' === $method ? array( 'GET', 'HEAD' ) : array( $method ) as $verb ) {
-				$valid = $valid || hash_equals( hash_hmac( 'sha256', 'pncp-sig|v1|' . $verb . '|' . $one . '|' . $path . '|' . $time . '|' . $m[2], $key ), $m[3] );
+				if ( ! $valid ) {
+					$signed = 'pncp-sig|v1|' . $verb . '|' . $one . '|' . $path . '|'
+						. $time . '|' . $m[2];
+					$valid  = hash_equals( hash_hmac( 'sha256', $signed, $key ), $m[3] );
+				}
 			}
 		}
 		if ( ! $valid ) {
@@ -1560,6 +1685,257 @@ final class PNCP_Precheck_Runtime {
 	}
 
 	/**
+	 * 3.13.0: is an "always allowed" User-Agent confirmed by its address (PNCP_Bots::check()'s $allowed_pinned)? An
+	 * entry pinned to IPs that the address is in, an allowed AI search bot or a plugin's bot (third value), or a link
+	 * preview of PNCP_Bots::preview_pins() from its operator's network ("preview_pins"). Only for a reliable address.
+	 *
+	 * @param array<string, mixed> $c        Configuration.
+	 * @param string               $ua       User-Agent (lowercase).
+	 * @param string               $ip       IP.
+	 * @param bool                 $reliable Whether the IP can be trusted.
+	 * @return bool
+	 */
+	public static function ua_pinned( $c, $ua, $ip, $reliable ) {
+		if ( '' === $ua ) {
+			return false;
+		}
+		foreach ( isset( $c['allow_ua'] ) && is_array( $c['allow_ua'] ) ? $c['allow_ua'] : array() as $entry ) {
+			if ( ! is_array( $entry ) || ! isset( $entry[0] ) || '' === (string) $entry[0] || '=' === (string) $entry[0] ) {
+				continue;
+			}
+			$needle = (string) $entry[0];
+			if ( '=' === $needle[0] ? trim( $ua ) !== trim( substr( $needle, 1 ) ) : false === strpos( $ua, $needle ) ) {
+				continue;
+			}
+			if ( ! empty( $entry[2] ) || ( $reliable && isset( $entry[1] ) && is_array( $entry[1] ) && self::in_any( $ip, $entry[1] ) ) ) {
+				return true;
+			}
+		}
+		if ( ! $reliable ) {
+			return false;
+		}
+		foreach ( isset( $c['preview_pins'] ) && is_array( $c['preview_pins'] ) ? $c['preview_pins'] : array() as $pin ) {
+			if ( is_array( $pin ) && isset( $pin[0], $pin[1] ) && is_array( $pin[0] ) && is_array( $pin[1] ) && self::ua_in( $ua, array_map( 'strval', $pin[0] ) ) ) {
+				return self::in_any( $ip, $pin[1] );
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 3.13.0: is the request a payment gateway's callback to WooCommerce, as PNCP_Bots::is_payment_webhook()? Only
+	 * when the configuration has the markers ("webhooks", written while WooCommerce is active).
+	 *
+	 * @param array<string, mixed> $c Configuration.
+	 * @return bool
+	 */
+	public static function is_webhook( $c ) {
+		if ( empty( $c['webhooks'] ) || ! is_array( $c['webhooks'] ) ) {
+			return false;
+		}
+		$uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '/';
+		$path = strtolower( rawurldecode( (string) parse_url( $uri, PHP_URL_PATH ) ) );
+		$args = array();
+		parse_str( (string) parse_url( $uri, PHP_URL_QUERY ), $args );
+		foreach ( isset( $c['webhooks']['query'] ) ? (array) $c['webhooks']['query'] : array() as $name ) {
+			$name = str_replace( array( '.', ' ' ), '_', (string) $name ); // As parse_str() spells the names.
+			if ( '' !== $name && isset( $args[ $name ] ) && is_string( $args[ $name ] ) && '' !== trim( $args[ $name ] ) ) {
+				return true;
+			}
+		}
+		foreach ( isset( $c['webhooks']['paths'] ) ? (array) $c['webhooks']['paths'] : array() as $part ) {
+			if ( '' !== (string) $part && false !== strpos( $path . '/', strtolower( (string) $part ) ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 3.13.0: a feed (RSS / Atom), from its address: /feed/, /…/feed/atom/ or ?feed=. Feed readers send no browser
+	 * headers, so the headless checks skip them, as in the normal check.
+	 *
+	 * @return bool
+	 */
+	public static function is_feed() {
+		$uri  = isset( $_SERVER['REQUEST_URI'] ) ? (string) $_SERVER['REQUEST_URI'] : '/';
+		$path = strtolower( rawurldecode( (string) parse_url( $uri, PHP_URL_PATH ) ) );
+		return (bool) preg_match( '#/feed(?:/[a-z0-9_-]*)?/?$#', $path ) || (bool) preg_match( '/(?:^|&)feed=/i', (string) parse_url( $uri, PHP_URL_QUERY ) );
+	}
+
+	/**
+	 * 3.13.0: did the request come over HTTPS? HTTPS or port 443 as WordPress's is_ssl(), or X-Forwarded-Proto:
+	 * https from a proxy "Real visitor IP" trusts (a CDN or a load balancer that ends TLS).
+	 *
+	 * @param array<string, mixed> $c Configuration.
+	 * @return bool
+	 */
+	public static function https( $c ) {
+		if ( isset( $_SERVER['HTTPS'] ) && '' !== (string) $_SERVER['HTTPS'] && 'off' !== strtolower( (string) $_SERVER['HTTPS'] ) ) {
+			return true;
+		}
+		if ( isset( $_SERVER['SERVER_PORT'] ) && '443' === (string) $_SERVER['SERVER_PORT'] ) {
+			return true;
+		}
+		$proto = isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ? strtolower( trim( (string) $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ) : '';
+		return 'https' === $proto && self::trusted( self::normalize_ip( isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : '' ), $c );
+	}
+
+	/**
+	 * 3.13.0: the request headers header_mismatch() reads, as PNCP_Bots::request_headers().
+	 *
+	 * @return array<string, string>
+	 */
+	public static function request_headers() {
+		$out = array();
+		foreach ( array( 'sec-ch-ua', 'sec-ch-ua-platform', 'sec-ch-ua-mobile', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest' ) as $name ) {
+			$key          = 'HTTP_' . strtoupper( str_replace( '-', '_', $name ) );
+			$out[ $name ] = isset( $_SERVER[ $key ] ) ? trim( (string) $_SERVER[ $key ] ) : '';
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.13.0: a headless or fake browser, as PNCP_Bots::fake_browser() (the same rules, repeated here: this file loads
+	 * no other file of the plugin).
+	 *
+	 * @param string $ua    User-Agent (as sent).
+	 * @param bool   $https Whether the request came over HTTPS.
+	 * @return string headless | fake_browser | ''.
+	 */
+	public static function fake_browser( $ua, $https ) {
+		$hints = isset( $_SERVER['HTTP_SEC_CH_UA'] ) ? (string) $_SERVER['HTTP_SEC_CH_UA'] : '';
+		if ( false !== stripos( $hints, 'HeadlessChrome' ) ) {
+			return 'headless';
+		}
+		if ( ! $https || false !== strpos( $ua, '; wv)' ) || ! empty( $_SERVER['HTTP_SEC_FETCH_MODE'] ) ) {
+			return '';
+		}
+		if ( preg_match( '#\b(?:Chrome|Chromium)/(\d+)#', $ua, $m ) ) {
+			return (int) $m[1] >= 90 && '' === trim( $hints ) ? 'fake_browser' : '';
+		}
+		if ( preg_match( '#\bFirefox/(\d+)#', $ua, $m ) ) {
+			return (int) $m[1] >= 90 ? 'fake_browser' : '';
+		}
+		return '';
+	}
+
+	/**
+	 * 3.13.0: do the browser's own headers fit the browser its User-Agent names? The same rules as
+	 * PNCP_Bots::header_mismatch(), repeated here (this file loads no other file of the plugin; tests/t_31214_bots.php
+	 * sends the same headers to both).
+	 *
+	 * @param string                $ua    User-Agent (as sent).
+	 * @param array<string, string> $h     Lowercase header name => value (request_headers()).
+	 * @param bool                  $https Whether the request came over HTTPS.
+	 * @return string '' (they fit), missing, implausible, version, platform or engine.
+	 */
+	public static function header_mismatch( $ua, $h, $https ) {
+		$ua = (string) $ua;
+		if ( ! $https || false !== strpos( $ua, '; wv)' ) || 0 !== strpos( $ua, 'Mozilla/5.0 (' ) ) {
+			return '';
+		}
+		$get   = static function ( $name ) use ( $h ) {
+			return isset( $h[ $name ] ) ? trim( (string) $h[ $name ] ) : '';
+		};
+		$hints = $get( 'sec-ch-ua' );
+		$site  = strtolower( $get( 'sec-fetch-site' ) );
+		$mode  = strtolower( $get( 'sec-fetch-mode' ) );
+		$dest  = strtolower( $get( 'sec-fetch-dest' ) );
+		if ( preg_match( '#\b(?:Chrome|Chromium)/(\d+)\.#', $ua, $m ) ) {
+			$engine = 'chromium';
+			$major  = (int) $m[1];
+			if ( $major < 90 ) {
+				return '';
+			}
+		} elseif ( preg_match( '#\bFirefox/(\d+)\.#', $ua, $m ) ) {
+			if ( (int) $m[1] < 90 ) {
+				return '';
+			}
+			$engine = 'other';
+			$major  = 0;
+		} elseif ( preg_match( '#\bVersion/(\d+)\.(\d+)[^ ]*(?: Mobile/[A-Za-z0-9]+)? Safari/#', $ua, $m ) && ! preg_match( '#\b(?:CriOS|FxiOS|EdgiOS|OPiOS|Android)\b#', $ua ) ) {
+			if ( 100 * (int) $m[1] + (int) $m[2] < 1604 ) {
+				return '';
+			}
+			$engine = 'other';
+			$major  = 0;
+		} else {
+			return '';
+		}
+		if ( '' === $site || '' === $mode || '' === $dest ) {
+			return 'missing';
+		}
+		if ( ! in_array( $site, array( 'none', 'same-origin', 'same-site', 'cross-site' ), true ) || ! in_array( $mode, array( 'navigate', 'same-origin', 'no-cors', 'cors', 'websocket' ), true ) || ! preg_match( '/^[a-z]+(?:-[a-z]+)*$/', $dest ) ) {
+			return 'implausible';
+		}
+		if ( 'other' === $engine ) {
+			return '' !== $hints ? 'engine' : '';
+		}
+		if ( '' === $hints ) {
+			return 'missing';
+		}
+		// The brands: "Name";v="142", … One of them is a made-up "Not A Brand" with a random version (GREASE).
+		if ( ! preg_match_all( '#"([^"]{1,64})"\s*;\s*v\s*=\s*"(\d+)[^"]*"#', $hints, $brands, PREG_SET_ORDER ) ) {
+			return 'implausible';
+		}
+		$chromium = null;
+		$any      = false;
+		$real     = 0;
+		foreach ( $brands as $brand ) {
+			if ( preg_match( '#not.?a.?brand#i', $brand[1] ) ) {
+				continue;
+			}
+			++$real;
+			if ( 'chromium' === strtolower( $brand[1] ) ) {
+				$chromium = (int) $brand[2];
+			}
+			if ( (int) $brand[2] === $major ) {
+				$any = true;
+			}
+		}
+		if ( 0 === $real ) {
+			return 'implausible';
+		}
+		if ( null !== $chromium ? $chromium !== $major : ! $any ) {
+			return 'version';
+		}
+		$platform = strtolower( trim( $get( 'sec-ch-ua-platform' ), " \t\"" ) );
+		$systems  = array(
+			'windows'     => 'windows',
+			'macos'       => 'mac',
+			'linux'       => 'linux',
+			'android'     => 'android',
+			'chrome os'   => 'cros',
+			'chromium os' => 'cros',
+			'ios'         => 'ios',
+		);
+		if ( ! isset( $systems[ $platform ] ) ) {
+			return ''; // Not sent, "Unknown", or a system this check does not know: no opinion.
+		}
+		if ( false !== strpos( $ua, 'Android' ) ) {
+			$system = 'android';
+		} elseif ( false !== strpos( $ua, 'CrOS' ) ) {
+			$system = 'cros';
+		} elseif ( false !== strpos( $ua, 'Windows NT' ) ) {
+			$system = 'windows';
+		} elseif ( false !== strpos( $ua, 'Macintosh' ) ) {
+			$system = 'mac';
+		} elseif ( preg_match( '#\b(?:iPhone|iPad|iPod)\b#', $ua ) ) {
+			$system = 'ios';
+		} elseif ( false !== strpos( $ua, 'Linux' ) || false !== strpos( $ua, 'X11' ) ) {
+			$system = 'linux';
+		} else {
+			return '';
+		}
+		$claimed = $systems[ $platform ];
+		if ( $claimed === $system || ( 'linux' === $system && in_array( $claimed, array( 'android', 'cros' ), true ) ) ) {
+			return '';
+		}
+		return 'platform';
+	}
+
+	/**
 	 * 3.4.3: does the visitor have a valid human check cookie for cached pages (PNCP_Human::pc_value())?
 	 *
 	 * @param array<string, mixed> $c      Configuration.
@@ -1650,15 +2026,25 @@ final class PNCP_Precheck_Runtime {
 			return 1; // 3.12.9: suspended by the circuit breaker (breaker()).
 		}
 		$minute = (int) floor( $now / 60 );
+		// 3.13.0: a sliding window, as PNCP_Bots::carried(): the previous minute's count, weighed by the part of it
+		// still within the last 60 seconds, is added. The same counters (they already lived two minutes); with APCu
+		// and Redis the previous one is read in the same call (Redis: the same pipeline).
+		$slide  = ! isset( $c['sliding'] ) || ! empty( $c['sliding'] );
+		$weight = ( 60 - $now % 60 ) / 60;
 		if ( self::apcu_usable( $c ) ) {
 			$name = 'pncp_pc_' . md5( $c['dir'] . '|' . $key . '|' . $minute );
 			apcu_add( $name, 0, 120 );
 			$count = apcu_inc( $name );
 			if ( false !== $count ) {
-				return (int) $count;
+				$prev = $slide ? (int) apcu_fetch( 'pncp_pc_' . md5( $c['dir'] . '|' . $key . '|' . ( $minute - 1 ) ) ) : 0;
+				return (int) $count + (int) floor( $prev * $weight );
 			}
 		} elseif ( 'redis' === self::store( $c ) ) {
-			$count = self::mem_incr( $c, 'h:' . md5( $key ) . ':' . $minute, 120 );
+			$name  = 'h:' . md5( $key ) . ':';
+			$count = $slide ? self::mem_incr_prev( $c, $name . $minute, $name . ( $minute - 1 ), 120 ) : self::mem_incr( $c, $name . $minute, 120 );
+			if ( is_array( $count ) ) {
+				return $count[0] + (int) floor( $count[1] * $weight );
+			}
 			if ( false !== $count ) {
 				return $count;
 			}
@@ -1669,19 +2055,21 @@ final class PNCP_Precheck_Runtime {
 			self::maybe_sweep( $c, $now );
 		}
 		$file = $dir . '/' . md5( $key );
+		$prev = $slide ? (int) @filesize( $c['dir'] . '/hits/' . ( $minute - 1 ) . '/' . md5( $key ) ) : 0;
+		$prev = (int) floor( $prev * $weight );
 		if ( is_file( $file ) ) {
-			return self::increment( $file );
+			return self::increment( $file ) + $prev;
 		}
 		$net = '' !== $ip && ( ! isset( $c['new_files'] ) || (int) $c['new_files'] > 0 ) ? self::network_key( $ip ) : '';
 		if ( '' === $net ) {
-			return self::new_file_ok( $c, $now ) ? self::increment( $file ) : 1;
+			return self::new_file_ok( $c, $now ) ? self::increment( $file ) + $prev : 1 + $prev;
 		}
 		// The network's share of new files this minute (its own small file counts as one of them).
 		$share_file = $dir . '/.net-' . md5( $net );
 		$share      = is_file( $share_file ) || self::new_file_ok( $c, $now ) ? self::increment( $share_file ) : PHP_INT_MAX;
 		$per_net    = isset( $c['net_files'] ) ? max( 1, (int) $c['net_files'] ) : self::NET_FILES;
 		if ( $share <= $per_net && self::new_file_ok( $c, $now ) ) {
-			return self::increment( $file );
+			return self::increment( $file ) + $prev;
 		}
 		// Counted with the other new addresses of its network (per kind of count: the key's "|..." part).
 		$suffix = strstr( $key, '|' );
@@ -2108,7 +2496,8 @@ final class PNCP_Precheck_Runtime {
 	 * @return bool
 	 */
 	public static function put_atomic( $file, $contents, $data = '' ) {
-		$tmp  = dirname( $file ) . '/.' . basename( $file ) . '.' . substr( md5( uniqid( (string) mt_rand(), true ) ), 0, 10 ) . '.tmp';
+		// 3.12.11: not a hidden name (a random dot file looks like malware to scanners); it ends in .tmp, never .php.
+		$tmp  = $file . '.' . substr( md5( uniqid( (string) mt_rand(), true ) ), 0, 10 ) . '.tmp';
 		$root = self::root_owner();
 		$meta = $root ? self::owner_meta( $file ) : null;
 		if ( strlen( $contents ) !== @file_put_contents( $tmp, $contents ) ) {
@@ -2608,6 +2997,32 @@ final class PNCP_Precheck_Runtime {
 			}
 		);
 		return false === $res ? false : (int) $res;
+	}
+
+	/**
+	 * 3.13.0: as mem_incr() on Redis, and in the same pipeline reads another counter (the previous minute's, for the
+	 * sliding window of hit()). [count, other count] or false.
+	 *
+	 * @param array<string, mixed> $c     Configuration.
+	 * @param string               $name  Name.
+	 * @param string               $other Name of the counter read.
+	 * @param int                  $ttl   Seconds.
+	 * @return array{0:int, 1:int}|false
+	 */
+	public static function mem_incr_prev( $c, $name, $other, $ttl ) {
+		if ( 'redis' !== self::store( $c ) ) {
+			return false;
+		}
+		$key  = self::mem_key( $c, 'redis', $name );
+		$prev = self::mem_key( $c, 'redis', $other );
+		$res  = self::redis_call(
+			$c,
+			static function ( $redis ) use ( $key, $prev, $ttl ) {
+				$out = $redis->multi( Redis::PIPELINE )->set( $key, '0', self::set_options( true, $ttl ) )->incr( $key )->get( $prev )->exec();
+				return is_array( $out ) && isset( $out[1] ) && is_int( $out[1] ) ? array( $out[1], isset( $out[2] ) && is_numeric( $out[2] ) ? (int) $out[2] : 0 ) : false;
+			}
+		);
+		return is_array( $res ) ? $res : false;
 	}
 
 	/**

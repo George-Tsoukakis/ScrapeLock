@@ -265,7 +265,7 @@ $ok   = ! is_wp_error( $plan ) && 1 === count( $plan ) && 0 === $plan[0]['match'
 foreach ( is_wp_error( $plan ) ? array() : $plan[0]['triggers'] as $tr ) {
 	$ok = $ok && count( $tr['patterns'] ) <= 5 && 0 === $tr['type'] && 0 === $tr['match'];
 }
-t( 'plan: "Secret files" (21 patterns) = one rule, 5 URL triggers of ≤ 5, Match Any', $ok && 21 === count( $probes ), wp_json_encode( $plan ) );
+t( 'plan: "Secret files" (25 patterns since 3.13.0: .sql?…, %2eenv) = one rule, 5 URL triggers of ≤ 5, Match Any', $ok && 25 === count( $probes ), wp_json_encode( $plan ) );
 $plan = PNCP_Bunny::plan( array( 'patterns' => $presets['core_files']['patterns'] ) );
 t( 'plan: "WordPress\'s own files" (5 patterns) = one rule, one trigger, as before', ! is_wp_error( $plan ) && 1 === count( $plan ) && 1 === count( $plan[0]['triggers'] ) && 5 === count( $plan[0]['triggers'][0]['patterns'] ) );
 $plan = PNCP_Bunny::plan( array( 'patterns' => array( '*/a*' ) ) );
@@ -298,7 +298,7 @@ $r     = PNCP_Bunny::lock_preset( 'probes' );
 $there = at_bunny();
 t( 'lock "Secret files": accepted by the API that refuses > 5 patterns', true === $r && 1 === count( $there ) && within_limit( $there ), is_wp_error( $r ) ? $r->get_error_message() : '' );
 $rule = $there ? reset( $there ) : array();
-t( 'the rule: Match Any of 5 URL triggers, all 21 patterns, Description as before', $rule && 0 === $rule['TriggerMatchingType'] && 5 === count( $rule['Triggers'] ) && 21 === count( array_merge( ...array_column( $rule['Triggers'], 'PatternMatches' ) ) ) && 'ScrapeLock: ' . $presets['probes']['label'] . ' [preset_probes]' === $rule['Description'] );
+t( 'the rule: Match Any of 5 URL triggers, all 25 patterns, Description as before', $rule && 0 === $rule['TriggerMatchingType'] && 5 === count( $rule['Triggers'] ) && 25 === count( array_merge( ...array_column( $rule['Triggers'], 'PatternMatches' ) ) ) && 'ScrapeLock: ' . $presets['probes']['label'] . ' [preset_probes]' === $rule['Description'] );
 t( 'it blocks /.env, /backup.zip and /vendor/phpunit/x, not /shop/', $rule && blocks( $there, '/.env', '1.2.3.4' ) && blocks( $there, '/backup.zip', '1.2.3.4' ) && blocks( $there, '/vendor/phpunit/x', '1.2.3.4' ) && ! blocks( $there, '/shop/', '1.2.3.4' ) );
 $s = stored( 'preset_probes' );
 t( 'stored as one lock with its GUID(s)', $s && array( key( $there ) ) === $s['guids'] && key( $there ) === $s['guid'] && PNCP_Bunny::preset_locked( 'probes' ) );

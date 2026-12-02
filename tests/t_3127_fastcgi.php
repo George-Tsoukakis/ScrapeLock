@@ -311,8 +311,9 @@ PNCP_Stealth::render_card();
 $card = (string) ob_get_clean();
 preg_match( '#<p class="description">(Nginx fastcgi cache:[^<]*)</p>#', $card, $line );
 t( 'T the Stealth card: one line on the fastcgi cache and SCRAPELOCK_FASTCGI_CACHE_PATH, at most 20 words, the rest under More', isset( $line[1] ) && false !== strpos( $line[1], 'SCRAPELOCK_FASTCGI_CACHE_PATH' ) && str_word_count( $line[1], 0, '_' ) <= 20 && false !== strpos( $card, 'wp scrapelock cache status' ), isset( $line[1] ) ? $line[1] : substr( $card, 0, 300 ) );
-$readme = (string) file_get_contents( dirname( __DIR__ ) . '/readme.txt' );
-t( 'T readme FAQ: the fastcgi cache, the constant, the commands', false !== strpos( $readme, '= Does ScrapeLock empty the Nginx fastcgi cache? =' ) && false !== strpos( $readme, "define( 'SCRAPELOCK_FASTCGI_CACHE_PATH'" ) && false !== strpos( $readme, 'wp scrapelock cache purge --all' ) );
+// 3.12.13: the longer answers moved from the readme's FAQ to docs/user-guide.md ("### …" there).
+$readme = (string) file_get_contents( dirname( __DIR__ ) . '/readme.txt' ) . (string) file_get_contents( dirname( __DIR__ ) . '/docs/user-guide.md' );
+t( 'T readme FAQ: the fastcgi cache, the constant, the commands', false !== strpos( $readme, '### Does ScrapeLock empty the Nginx fastcgi cache?' ) && false !== strpos( $readme, "define( 'SCRAPELOCK_FASTCGI_CACHE_PATH'" ) && false !== strpos( $readme, 'wp scrapelock cache purge --all' ) );
 
 /* ---------- C. WP-CLI ---------- */
 

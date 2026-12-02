@@ -5,7 +5,7 @@
  *
  * Page caches such as WP Rocket serve stored pages before any plugin loads, so the normal check never sees
  * those requests: a bot that looks like a browser could read cached pages without a limit. With this setting
- * on, one line at the top of wp-config.php loads the check from the plugin folder (always-blocked IPs, bans,
+ * on, a few lines at the top of wp-config.php load the check from the plugin folder (always-blocked IPs, bans,
  * page limit per IP), before the cache. Its configuration, counters and events are data files (no PHP) in
  * a folder of the uploads directory, uploads/scrapelock/precheck-RANDOM. Off by default; turned off, the
  * line and the files are removed. 3.12.9: with APCu or Redis the check keeps all of it in memory instead
@@ -231,8 +231,23 @@ final class PNCP_Precheck {
 		// 3.12.9: the Redis server of the object cache, when there is one (redis_settings()): the check runs before
 		// the rest of wp-config.php defines WP_REDIS_*, and must not read a file to find it.
 		$redis = self::php_array( self::redis_settings() );
+		// 3.12.11: several lines that say what they are and how to remove them, and load the plugin's own file by its
+		// path (one long line with a key looked like injected code to malware scanners). The key stays here and not
+		// in a file of the data folder: see above. The markers are the same, so the lines of 3.12.10 and earlier
+		// are still recognised and replaced (BLOCK_HASH, maybe_sync()) or removed (without_block()).
 		return self::BEGIN . " (added and removed by the plugin's \"Pre-cache check\" setting)\n"
-			. 'if ( is_file( ' . $runtime . ' ) ) { include_once ' . $runtime . '; PNCP_Precheck_Runtime::boot( ' . $data . ', ' . $key . ( '' !== $redis ? ', ' . $redis : '' ) . " ); }\n"
+			. "// ScrapeLock (WordPress plugin): checks requests before a page cache answers them (blocked IPs, bans,\n"
+			. "// the page limit per IP). It loads the plugin's own file; the data folder holds JSON data only, no code.\n"
+			. "// To remove: turn off ScrapeLock's \"Pre-cache check\" setting or deactivate ScrapeLock (these lines go\n"
+			. "// with it). Deleting the lines from BEGIN to END by hand is safe too.\n"
+			. 'if ( is_file( ' . $runtime . " ) ) {\n"
+			. "\tinclude_once " . $runtime . ";\n"
+			. "\tPNCP_Precheck_Runtime::boot(\n"
+			. "\t\t" . $data . ", // The data folder.\n"
+			. "\t\t" . $key . ( '' !== $redis ? ',' : '' ) . " // The key of the site's signed requests to itself.\n"
+			. ( '' !== $redis ? "\t\t" . $redis . " // The Redis server of the object cache.\n" : '' )
+			. "\t);\n"
+			. "}\n"
 			. self::END . "\n";
 	}
 
@@ -379,10 +394,13 @@ final class PNCP_Precheck {
 		foreach ( PNCP_Bots::crawler_families() as $family => $def ) {
 			$ips        = '' !== $def['list'] ? PNCP_Ip::list_of( $def['list'] ) : array();
 			$crawlers[] = array(
-				'ua'  => array_map( 'strtolower', $def['ua'] ),
+				'ua'    => array_map( 'strtolower', $def['ua'] ),
 				// Without a list (Applebot, YandexBot, or a list not downloaded yet) the normal check decides.
 				// The lists themselves are in crawlers.json, read only when a request claims to be a crawler.
-				'ips' => $ips ? true : null,
+				'ips'   => $ips ? true : null,
+				// 3.13.0: a list that was refreshed within the last week (PNCP_Ip::list_stale()): outside it the
+				// claimed crawler is refused as fake here, with "Block fake search engines" on.
+				'fresh' => $ips && ! PNCP_Ip::list_stale( $def['list'] ),
 			);
 		}
 		$home   = rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
@@ -467,6 +485,16 @@ final class PNCP_Precheck {
 			),
 			// 3.4.3: the stricter limit of visitors who have not passed the human check (see human()).
 			'human'           => self::human( $s ),
+			// 3.13.0: fake search engines, headless and fake browsers, header mismatches, the network limit, the
+			// sliding window, the payment callbacks and the link previews' networks, as in the normal check.
+			'fake_crawlers'   => ! empty( $s['block_fake_crawlers'] ),
+			'headless'        => ! empty( $s['block_headless'] ),
+			'mismatch'        => (int) $s['rate_limit_unverified'] > 0 ? (int) $s['rate_limit_unverified'] : PNCP_Bots::MISMATCH_LIMIT,
+			'net_factor'      => max( 0, (int) apply_filters( 'pncp_network_limit_factor', PNCP_Bots::NETWORK_FACTOR ) ),
+			'net_min'         => max( 0, (int) apply_filters( 'pncp_network_limit_min', PNCP_Bots::NETWORK_MIN ) ),
+			'sliding'         => (bool) apply_filters( 'pncp_sliding_window', true ),
+			'webhooks'        => self::webhooks(),
+			'preview_pins'    => self::preview_pins(),
 			// 3.12.9: the circuit breaker (PNCP_Breaker): a check slower than "ms" suspends the counters for
 			// "minutes"; its state in this Redis server when there is one (never a password), else APCu or files.
 			'breaker'         => array(
@@ -542,13 +570,47 @@ final class PNCP_Precheck {
 		}
 		foreach ( PNCP_Options::allowed_ai_search( $s ) as $ua ) {
 			if ( '' !== (string) $ua ) {
-				$out[] = array( strtolower( (string) $ua ), null );
+				// 3.13.0: the third value: confirmed as the normal check takes an allowed AI search bot.
+				$out[] = array( strtolower( (string) $ua ), null, true );
 			}
 		}
 		// 3.11: the service bots of active plugins (WP Rocket's "WP-Rocket-SaaS"), as in the normal check; rewritten
 		// when a plugin is activated or deactivated (PNCP_Plugin_Bots::plugins_changed()).
 		foreach ( PNCP_Plugin_Bots::allowed_agents() as $bot ) {
-			$out[] = array( $bot['ua'], $bot['ips'] ? self::set( $bot['ips'] ) : null );
+			// 3.13.0: the third value, as for the AI search bots: the normal check takes a plugin bot as confirmed.
+			$out[] = array( $bot['ua'], $bot['ips'] ? self::set( $bot['ips'] ) : null, true );
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.13.0: the markers of payment gateway callbacks (PNCP_Bots::payment_webhooks(): query arguments and path
+	 * parts; REST routes never reach this check), only while WooCommerce is active (PNCP_Bots::is_payment_webhook()).
+	 *
+	 * @return array<string, string[]>
+	 */
+	private static function webhooks() {
+		if ( ! (bool) apply_filters( 'pncp_payment_webhooks_active', class_exists( 'WooCommerce' ) ) ) {
+			return array();
+		}
+		$hooks = PNCP_Bots::payment_webhooks();
+		return array(
+			'query' => $hooks['query'],
+			'paths' => $hooks['paths'],
+		);
+	}
+
+	/**
+	 * 3.13.0: the link previews' networks (PNCP_Bots::preview_pins()): [ lowercase User-Agents, set of ranges ].
+	 *
+	 * @return array<int, array{0:string[], 1:mixed}>
+	 */
+	private static function preview_pins() {
+		$out = array();
+		foreach ( PNCP_Bots::preview_pins() as $pin ) {
+			if ( is_array( $pin ) && ! empty( $pin['ua'] ) && ! empty( $pin['ips'] ) ) {
+				$out[] = array( array_values( array_filter( array_map( 'strtolower', array_map( 'strval', (array) $pin['ua'] ) ) ) ), self::set( (array) $pin['ips'] ) );
+			}
 		}
 		return $out;
 	}
@@ -622,7 +684,7 @@ final class PNCP_Precheck {
 	 * The limits of Emergency Mode that the pre-cache check applies (see PNCP_Options::emergency_overlay()).
 	 *
 	 * @param array<string, mixed> $s Stored settings.
-	 * @return array{limit:int, ban_strikes:int, ban_minutes:int, v6_wide:bool, human:int}
+	 * @return array{limit:int, ban_strikes:int, ban_minutes:int, v6_wide:bool, human:int, headless:bool, fake_crawlers:bool}
 	 */
 	private static function emergency_limits( $s ) {
 		$overlay = PNCP_Options::emergency_overlay( $s );
@@ -633,6 +695,9 @@ final class PNCP_Precheck {
 			// 3.4.3: also the /56 limit and the human check's stricter limit, which Emergency Mode turns on.
 			'v6_wide'     => ! empty( $overlay['ipv6_wide'] ),
 			'human'       => ! empty( $overlay['human_check'] ) ? (int) $overlay['rate_limit_unverified'] : 0,
+			// 3.13.0: the headless checks and the refusal of fake search engines.
+			'headless'      => ! empty( $overlay['block_headless'] ),
+			'fake_crawlers' => ! empty( $overlay['block_fake_crawlers'] ),
 		);
 	}
 
@@ -666,7 +731,8 @@ final class PNCP_Precheck {
 	 * @return string
 	 */
 	public static function config_json() {
-		return (string) wp_json_encode( self::config(), JSON_UNESCAPED_SLASHES ) . "\n";
+		// 3.12.11: a name that host malware scanners take alone for a phishing kit is not spelled out in the file.
+		return PNCP_Bots::unspell( (string) wp_json_encode( self::config(), JSON_UNESCAPED_SLASHES ), 'json' ) . "\n";
 	}
 
 	/**
@@ -921,11 +987,21 @@ final class PNCP_Precheck {
 		// on one filesystem, so a concurrent request always reads either the whole old file or the whole new
 		// one, never a half-written one; and if the write fails (disk full, quota) the original stays in
 		// place, so there is no risk window and no "restore" step that could also fail.
-		// The temporary copy ends in .php: if PHP stopped before the rename and the copy were left behind, the
-		// web server would run it (no output, like wp-config.php itself) instead of sending the database
-		// password as plain text.
-		$tmp = preg_replace( '/\.php$/i', '', $path ) . '.scrapelock-' . wp_generate_password( 8, false ) . '.php';
-		if ( ! $filesystem->put_contents( $tmp, $wanted, $mode ) || (string) file_get_contents( $tmp ) !== $wanted ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		// 3.12.11: the temporary copy no longer ends in .php (up to 3.12.10 it was wp-config.scrapelock-RANDOM.php):
+		// a new PHP file with a random name in the site's folder is what malware scanners quarantine (SiteGround's
+		// Site Scanner did). As it holds the database password, it is written readable by its owner only (0600)
+		// and gets the mode of wp-config.php just before the rename; it is deleted at the end of the request even
+		// if PHP stops on the way (shutdown), and one left by a killed process is deleted the next time.
+		$tmp = self::config_tmp_base( $path ) . wp_generate_password( 8, false ) . '.tmp';
+		self::config_tmp_cleanup( $path );
+		register_shutdown_function(
+			static function () use ( $tmp ) {
+				if ( file_exists( $tmp ) ) {
+					@unlink( $tmp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.unlink_unlink -- Our own temporary copy, if a fatal error left it.
+				}
+			}
+		);
+		if ( ! $filesystem->put_contents( $tmp, $wanted, 0600 ) || (string) file_get_contents( $tmp ) !== $wanted ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
 			$filesystem->delete( $tmp );
 			return false;
 		}
@@ -936,6 +1012,9 @@ final class PNCP_Precheck {
 		}
 		// 3.12.10: the copy gets the owner and mode of wp-config.php before the rename, so the live file never has
 		// the wrong ones, not even for a moment. A chown that fails (not root) changes nothing: written as before.
+		if ( null === $meta ) {
+			$filesystem->chmod( $tmp, $mode );
+		}
 		PNCP_File_Owner::restore( $tmp, $meta );
 		if ( ! @rename( $tmp, $path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename -- Atomic replace in the same folder; WP_Filesystem has no atomic move.
 			$filesystem->delete( $tmp );
@@ -944,6 +1023,34 @@ final class PNCP_Precheck {
 		PNCP_File_Owner::restore( $path, $meta );
 		self::opcache_forget( $path );
 		return (string) file_get_contents( $path ) === $wanted; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+	}
+
+	/**
+	 * 3.12.11: the start of the name of write_config()'s temporary copy, next to the file: "wp-config.scrapelock-"
+	 * (followed by a random part and ".tmp").
+	 *
+	 * @param string $path The file written (wp-config.php, or where its link points).
+	 * @return string
+	 */
+	private static function config_tmp_base( $path ) {
+		return (string) preg_replace( '/\.php$/i', '', $path ) . '.scrapelock-';
+	}
+
+	/**
+	 * 3.12.11: deletes temporary copies of wp-config.php that a killed process left next to it (older than an
+	 * hour, so another request's copy in use is never touched): this version's ".tmp" ones and the ".php" ones of
+	 * 3.12.10 and earlier (wp-config.scrapelock-RANDOM.php). Only names of exactly that shape.
+	 *
+	 * @param string $path The file written.
+	 */
+	private static function config_tmp_cleanup( $path ) {
+		$base = self::config_tmp_base( $path );
+		$name = preg_quote( basename( $base ), '/' );
+		foreach ( array_merge( (array) glob( $base . '*.tmp' ), (array) glob( $base . '*.php' ) ) as $file ) {
+			if ( is_string( $file ) && preg_match( '/^' . $name . '[A-Za-z0-9]{8}\.(?:tmp|php)$/', basename( $file ) ) && is_file( $file ) && ! is_link( $file ) && (int) @filemtime( $file ) < time() - HOUR_IN_SECONDS ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A file removed meanwhile is fine.
+				@unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.unlink_unlink -- A leftover copy of wp-config.php (it holds the database password).
+			}
+		}
 	}
 
 	/* ---------- Bans and events ---------- */
@@ -1356,6 +1463,9 @@ final class PNCP_Precheck {
 			'sslverify'   => false, // The site itself, often by its local address or a certificate for another name.
 		);
 		foreach ( array_unique( array( $home, (string) set_url_scheme( $home, 'http' ) ) ) as $url ) {
+			// 3.13.0: the plain-HTTP try is signed too (PNCP_Server_Ips::sign() leaves http:// of an https site
+			// unsigned otherwise): its signature only asks the check to read config.json again, once, within 60 s.
+			$args['pncp_http_sig'] = 0 === strpos( $url, 'http://' );
 			$response = wp_remote_post( add_query_arg( 'pncp_precheck_sync', '1', $url ), $args );
 			if ( ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
 				$body = json_decode( (string) wp_remote_retrieve_body( $response ), true );

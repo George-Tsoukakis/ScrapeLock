@@ -216,10 +216,12 @@ final class PNCP_Surface {
 	 * set. Both are read when the page is finished, so defining them now is in time; a value the site set is kept.
 	 */
 	private static function quiet_cache_plugins() {
-		foreach ( array( 'WP_ROCKET_WHITE_LABEL_FOOTPRINT', 'WP_REDIS_DISABLE_COMMENT' ) as $name ) {
-			if ( ! defined( $name ) ) {
-				define( $name, true );
-			}
+		// The names are those two plugins' own documented constants, so they cannot carry ScrapeLock's prefix.
+		if ( ! defined( 'WP_ROCKET_WHITE_LABEL_FOOTPRINT' ) ) {
+			define( 'WP_ROCKET_WHITE_LABEL_FOOTPRINT', true ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- WP Rocket's own setting constant, read by WP Rocket.
+		}
+		if ( ! defined( 'WP_REDIS_DISABLE_COMMENT' ) ) {
+			define( 'WP_REDIS_DISABLE_COMMENT', true ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- Redis Object Cache's own setting constant, read by that plugin.
 		}
 	}
 

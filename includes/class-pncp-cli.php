@@ -400,6 +400,10 @@ final class PNCP_Cli {
 	 * Shows the state of Lockdown. Read only: Lockdown cannot be locked or unlocked from here (it opens only
 	 * with the authenticator app, or SCRAPELOCK_UNLOCK in wp-config.php).
 	 *
+	 * To turn the lock off from the server (lost phone, no recovery code left): wp config set SCRAPELOCK_UNLOCK true
+	 * --raw --type=constant. Remove the app on the Lockdown page and connect a new one, then wp config delete
+	 * SCRAPELOCK_UNLOCK.
+	 *
 	 * ## OPTIONS
 	 *
 	 * <action>
@@ -424,7 +428,8 @@ final class PNCP_Cli {
 	 */
 	public function lockdown( $args, $assoc_args ) {
 		if ( 'status' !== (string) $args[0] ) {
-			WP_CLI::error( __( 'Use: wp scrapelock lockdown status. Lockdown is locked and unlocked on the ScrapeLock page, with the authenticator app.', 'scrapelock' ) );
+			// 3.13.0: no unlock from here (hosting panels run WP-CLI too), but the way in from the server is named.
+			WP_CLI::error( __( 'Use: wp scrapelock lockdown status. Lockdown is locked and unlocked on the ScrapeLock page, with the authenticator app or a recovery code. From the server: wp config set SCRAPELOCK_UNLOCK true --raw --type=constant turns the lock off while the line is there; remove the app on the Lockdown page and connect a new one, then wp config delete SCRAPELOCK_UNLOCK.', 'scrapelock' ) );
 		}
 		$format = self::format( $assoc_args );
 		$yes    = __( 'Yes', 'scrapelock' );
@@ -621,6 +626,7 @@ final class PNCP_Cli {
 			'prefetch'      => __( 'a prefetch within its own limit', 'scrapelock' ),
 			'media'         => __( 'image or file; counted in the media limit, not as a page', 'scrapelock' ), // 3.12.1: as on the card.
 			'media_preview' => __( 'a link preview in the “Always allowed” list; its images and files are not counted', 'scrapelock' ), // 3.12.2: as on the card.
+			'webhook'       => __( 'a payment gateway\'s callback to WooCommerce (never refused or counted)', 'scrapelock' ), // 3.13.0.
 			'passed'        => __( 'it passes every check, and is within the limits this minute', 'scrapelock' ),
 		);
 	}

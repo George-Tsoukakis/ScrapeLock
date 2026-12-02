@@ -289,7 +289,7 @@ $cases = array(
 	array( 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)', '', 'preview', 'Discordbot' ),
 	array( 'WP Rocket/Preload', '', 'service', 'WP Rocket' ),
 	array( 'Mozilla/5.0+(compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)', '', 'service', 'UptimeRobot' ),
-	array( 'WordPress/6.7; https://pharmacyneeds.gr', '', 'service', 'WordPress' ),
+	array( 'WordPress/6.7; https://example.com', '', 'service', 'WordPress' ),
 	array( 'OneSignal/1.0', '', 'service', 'OneSignal' ),
 	array( 'curl/8.5.0', '', 'script', 'curl' ),
 	array( 'python-requests/2.31.0', '', 'script', 'python-requests' ),
@@ -326,12 +326,12 @@ t( 'family labels for every family', array() === array_diff( PNCP_Traffic_Ua::FA
 
 PNCP_Traffic::reset();
 $now_ms = time() * 1000;
-$sample = 'HIT|200|1732099200000|5120|4431349|198.51.100.7|https://www.google.com/|https://pharmacyneeds.gr/shop/|DE|' . $chrome . '|abc123|GR';
+$sample = 'HIT|200|1732099200000|5120|4431349|198.51.100.7|https://www.google.com/|https://example.com/shop/|DE|' . $chrome . '|abc123|GR';
 $row    = PNCP_Bunny::parse_line( $sample );
 t( 'Bunny: the sample line from 2024 is refused (older than the raw window)', is_array( $row ) && false === PNCP_Traffic::ingest( $row, 'bunny' ) && 1 === PNCP_Traffic::dropped()['old'] );
-$row = PNCP_Bunny::parse_line( bunny_line( 'HIT', 200, $now_ms, 5120, '198.51.100.7', 'https://www.google.com/search?q=pharmacy', 'https://pharmacyneeds.gr/shop/?utm_source=x', $chrome, 'GR', 'abc123' ) );
+$row = PNCP_Bunny::parse_line( bunny_line( 'HIT', 200, $now_ms, 5120, '198.51.100.7', 'https://www.google.com/search?q=pharmacy', 'https://example.com/shop/?utm_source=x', $chrome, 'GR', 'abc123' ) );
 t( 'Bunny: a current line is taken', PNCP_Traffic::ingest( $row, 'bunny' ) );
-$row = PNCP_Bunny::parse_line( bunny_line( 'MISS', 404, $now_ms, 0, '198.51.100.8', '-', 'https://pharmacyneeds.gr/no-such-page/?ref=feed', 'python-requests/2.31.0', 'US', 'abc124' ) );
+$row = PNCP_Bunny::parse_line( bunny_line( 'MISS', 404, $now_ms, 0, '198.51.100.8', '-', 'https://example.com/no-such-page/?ref=feed', 'python-requests/2.31.0', 'US', 'abc124' ) );
 PNCP_Traffic::ingest( $row, 'bunny' );
 PNCP_Traffic::flush();
 $rows = raw_rows( "src = 'bunny'" );
@@ -348,9 +348,9 @@ PNCP_Traffic::purge_all();
 $zone  = '424242';
 $lines = array();
 for ( $i = 0; $i < 30; $i++ ) {
-	$lines[] = bunny_line( 0 === $i % 3 ? 'MISS' : 'HIT', 0 === $i % 10 ? 404 : 200, $now_ms - $i * 1000, 1000 + $i, '45.159.10.' . ( $i % 5 + 1 ), 'https://www.google.com/', 'https://pharmacyneeds.gr/product-' . ( $i % 4 ) . '/', $chrome, 'GR', 'imp' . $i );
+	$lines[] = bunny_line( 0 === $i % 3 ? 'MISS' : 'HIT', 0 === $i % 10 ? 404 : 200, $now_ms - $i * 1000, 1000 + $i, '45.159.10.' . ( $i % 5 + 1 ), 'https://www.google.com/', 'https://example.com/product-' . ( $i % 4 ) . '/', $chrome, 'GR', 'imp' . $i );
 }
-$lines[] = bunny_line( 'HIT', 200, 1732099200000, 100, '45.159.10.9', '-', 'https://pharmacyneeds.gr/old/', $chrome, 'GR', 'old' );
+$lines[] = bunny_line( 'HIT', 200, 1732099200000, 100, '45.159.10.9', '-', 'https://example.com/old/', $chrome, 'GR', 'old' );
 $mock    = static function ( $pre, $args, $url ) use ( $lines ) {
 	if ( false === strpos( $url, 'mock-traffic-log.test' ) ) {
 		return $pre;
@@ -413,9 +413,9 @@ $when = static function ( $ago ) use ( $tz ) {
 	return $d->format( 'd/M/Y:H:i:s O' );
 };
 $s  = PNCP_Options::get();
-$p1 = PNCP_Traffic_Log::parse_line( '203.0.113.10 - - [' . $when( 30 ) . '] "GET /shop/?page=2 HTTP/1.1" 200 5120 "https://pharmacyneeds.gr/" "' . $chrome . '"', $s );
-t( 'log: combined line', $p1 && '203.0.113.10' === $p1['ip'] && 'GET' === $p1['method'] && '/shop/?page=2' === $p1['url'] && 200 === $p1['status'] && 5120 === $p1['bytes'] && 'https://pharmacyneeds.gr/' === $p1['referer'] && $chrome === $p1['ua'] && abs( $p1['ts'] - ( time() - 30 ) ) < 2 && null === $p1['rt_ms'], wp_json_encode( $p1 ) );
-$p2 = PNCP_Traffic_Log::parse_line( 'pharmacyneeds.gr:443 203.0.113.11 - - [' . $when( 30 ) . '] "POST /wp-login.php HTTP/2.0" 302 0 "-" "curl/8.5.0"', $s );
+$p1 = PNCP_Traffic_Log::parse_line( '203.0.113.10 - - [' . $when( 30 ) . '] "GET /shop/?page=2 HTTP/1.1" 200 5120 "https://example.com/" "' . $chrome . '"', $s );
+t( 'log: combined line', $p1 && '203.0.113.10' === $p1['ip'] && 'GET' === $p1['method'] && '/shop/?page=2' === $p1['url'] && 200 === $p1['status'] && 5120 === $p1['bytes'] && 'https://example.com/' === $p1['referer'] && $chrome === $p1['ua'] && abs( $p1['ts'] - ( time() - 30 ) ) < 2 && null === $p1['rt_ms'], wp_json_encode( $p1 ) );
+$p2 = PNCP_Traffic_Log::parse_line( 'example.com:443 203.0.113.11 - - [' . $when( 30 ) . '] "POST /wp-login.php HTTP/2.0" 302 0 "-" "curl/8.5.0"', $s );
 t( 'log: Apache vhost_combined (vhost:port in front)', $p2 && '203.0.113.11' === $p2['ip'] && 'POST' === $p2['method'] && 302 === $p2['status'] && '' === $p2['referer'] || ( $p2 && '-' === $p2['referer'] ), wp_json_encode( $p2 ) );
 $p3 = PNCP_Traffic_Log::parse_line( '10.0.0.5 - - [' . $when( 30 ) . '] "GET /a HTTP/1.1" 504 0 "-" "Mozilla/5.0" "203.0.113.50, 10.0.0.4" rt=1.234 uct="0.000" urt="1.200"', $s );
 t( 'log: Nginx with rt= and X-Forwarded-For behind a private proxy: the client and the time', $p3 && '203.0.113.50' === $p3['ip'] && 1234 === $p3['rt_ms'] && 504 === $p3['status'], wp_json_encode( $p3 ) );

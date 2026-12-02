@@ -404,20 +404,37 @@ final class PNCP_Cli_Server {
 			}
 			$xs   = $xl ? $flat[ $start ][2] : $flat[ $start ][2] - 1;
 			$ys   = $yl ? $flat[ $start ][3] : $flat[ $start ][3] - 1;
-			$out .= '@@ -' . $xs . ( 1 === $xl ? '' : ',' . $xl ) . ' +' . $ys . ( 1 === $yl ? '' : ',' . $yl ) . " @@\n" . $lines;
+			$out .= '@@ -' . $xs . ( 1 === $xl ? '' : ',' . $xl )
+				. ' +' . $ys . ( 1 === $yl ? '' : ',' . $yl ) . " @@\n" . $lines;
 			$i    = $end + 1;
 		}
 		return $out;
 	}
 
 	/**
-	 * The program on PATH (then the usual places), or ''.
+	 * 3.12.11: the only programs whose default commands are built here (commands(), cache status). Any other name
+	 * is never looked for, so a default command can only start one of these.
+	 */
+	const PROGRAMS = array( 'nginx', 'apachectl', 'apache2ctl', 'systemctl' );
+
+	/**
+	 * The program on PATH (then the usual places), or ''. Only the programs of PROGRAMS, and a place only when its
+	 * file name is one of them.
 	 *
 	 * @param string[] $names  Program names.
 	 * @param string[] $places Other full paths to try.
 	 * @return string
 	 */
 	public static function find_program( $names, $places = array() ) {
+		$names  = array_values( array_intersect( $names, self::PROGRAMS ) );
+		$places = array_values(
+			array_filter(
+				$places,
+				static function ( $place ) {
+					return in_array( basename( (string) $place ), self::PROGRAMS, true );
+				}
+			)
+		);
 		foreach ( $names as $name ) {
 			foreach ( explode( PATH_SEPARATOR, (string) getenv( 'PATH' ) ) as $dir ) {
 				if ( '' !== $dir && is_file( $dir . '/' . $name ) && is_executable( $dir . '/' . $name ) ) {
@@ -434,28 +451,26 @@ final class PNCP_Cli_Server {
 	}
 
 	/**
-	 * Runs a command of the system (through the shell, as typed by the person at the server, or built here with
-	 * escapeshellarg()): its exit code and its output (stdout and stderr together).
+	 * Runs a command of the system: its exit code and its output (stdout, then stderr). Only from WP-CLI
+	 * (cli_only()), and only one of two kinds: a default built by commands() from a program of PROGRAMS (its full
+	 * path through escapeshellarg(), then fixed arguments), or --test-cmd / --reload-cmd as the person at the
+	 * server typed them. 3.12.13: through WP-CLI's own runner (WP_CLI\Process, what WP_CLI::launch() uses); the
+	 * plugin starts no process itself. Standard input is /dev/null (the command runs in a subshell), so a reload
+	 * never waits for a password.
 	 *
 	 * @param string $command The command.
 	 * @return array{0:int, 1:string}
 	 */
 	private static function run( $command ) {
-		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.system_calls_proc_open -- WP-CLI only (cli_only()): the test and reload commands of the web server, which is what "rules install" is for.
-		$proc = proc_open(
-			$command . ' 2>&1',
-			array(
-				0 => array( 'file', '/dev/null', 'r' ),
-				1 => array( 'pipe', 'w' ),
-			),
-			$pipes
-		);
-		if ( ! is_resource( $proc ) ) {
+		self::cli_only();
+		$command = trim( (string) $command );
+		if ( '' === $command || ! WP_CLI\Utils\check_proc_available( 'rules', true ) ) {
 			return array( 127, __( 'The command could not be started.', 'scrapelock' ) );
 		}
-		$output = (string) stream_get_contents( $pipes[1] );
-		fclose( $pipes[1] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- The pipe of proc_open().
-		return array( (int) proc_close( $proc ), trim( $output ) );
+		// On lines of their own, the brackets also close a typed command that ends with a "#" comment.
+		$run    = WP_CLI\Process::create( "(\n" . $command . "\n) < /dev/null" )->run();
+		$output = trim( trim( (string) $run->stdout ) . "\n" . trim( (string) $run->stderr ) );
+		return array( (int) $run->return_code, $output );
 	}
 
 	/**
@@ -630,6 +645,14 @@ final class PNCP_Cli_Server {
 					}
 					$text = str_replace( 'YOUR_TOKEN', $token, $text );
 				}
+				if ( false !== strpos( $text, PNCP_Rules::SECRET_SLOT ) ) {
+					// 3.13.0: "Only through the CDN" needs the CDN secret in the file (the Server rules tab never shows it).
+					$secret = trim( (string) PNCP_Options::stored()['cdn_secret'] );
+					if ( '' === $secret || ! preg_match( '/^[A-Za-z0-9._\-]+$/', $secret ) ) {
+						WP_CLI::error( __( 'The rules for “Only through the CDN” need the CDN shared secret, and none is set.', 'scrapelock' ) );
+					}
+					$text = str_replace( PNCP_Rules::SECRET_SLOT, $secret, $text );
+				}
 				$new = $f['htaccess'] || 1 < count( $f['parts'] ) ? self::file_text( $part, $text, $new, $f['htaccess'] ) : $text;
 			}
 			if ( $new === $old ) {
@@ -658,8 +681,20 @@ final class PNCP_Cli_Server {
 				@chmod( $real . '.new', 0644 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- A new .htaccess, readable by the web server.
 				PNCP_File_Owner::restore( $real . '.new', null );
 			}
+			// 3.13.0: a file that holds the CDN secret is never readable by every user of the server.
+			$secret = trim( (string) PNCP_Options::stored()['cdn_secret'] );
+			if ( '' !== $secret && false !== strpos( $new, $secret ) && ! $f['htaccess'] ) {
+				clearstatcache( true, $real . '.new' );
+				$mode = (int) @fileperms( $real . '.new' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- 0 = unknown.
+				if ( $mode & 0007 ) {
+					@chmod( $real . '.new', ( $mode & 0770 ) | 0640 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- The server reads it as root.
+				}
+			} elseif ( '' !== $secret && false !== strpos( $new, $secret ) ) {
+				WP_CLI::warning( __( 'This .htaccess now holds the CDN secret. Apache never serves .htaccess files, but every user of the server who can read the folder can read it.', 'scrapelock' ) );
+			}
 			$diff = self::unified_diff( $old, $new, $f['path'] );
-			WP_CLI::log( '' !== $token ? str_replace( $token, '[token]', $diff ) : $diff );
+			$diff = '' !== $token ? str_replace( $token, '[token]', $diff ) : $diff;
+			WP_CLI::log( strlen( $secret ) >= 6 ? str_replace( $secret, '[secret]', $diff ) : $diff );
 			$f['existed'] = is_file( $real );
 			$changed[]    = $f;
 		}

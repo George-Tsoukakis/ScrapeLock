@@ -129,6 +129,12 @@ final class PNCP_Early {
 		if ( apply_filters( 'pncp_skip_guard', false, 'early', $ip ) ) {
 			return null;
 		}
+		// 3.13.0: a payment gateway's callback to WooCommerce (PNCP_Bots::is_payment_webhook()): never refused here.
+		// The other plugins are not loaded yet, so WooCommerce counts as active when it is in the active plugins.
+		$plugins = array_merge( (array) get_option( 'active_plugins', array() ), is_multisite() ? array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) : array() );
+		if ( PNCP_Bots::is_payment_webhook( null, in_array( 'woocommerce/woocommerce.php', $plugins, true ) ) ) {
+			return null;
+		}
 
 		// A Cloudflare address means "Real visitor IP" is not set: no IP-based decision then, or a single
 		// block would hit every visitor that comes through the same Cloudflare server. 3.4: not when a CDN
@@ -231,27 +237,34 @@ final class PNCP_Early {
 	}
 
 	/**
-	 * The mu-plugin code. Only paths, written with var_export; if the plugin folder disappears, it does nothing.
+	 * The mu-plugin code: a plain loader of the plugin's own file, by its full path (written with var_export), with
+	 * comments that say what it is and how to remove it. If the plugin folder disappears, it does nothing.
+	 * 3.12.11: no variable path any more ($pncp_early_dir . 'includes/…' looked like a dropper to malware
+	 * scanners). A file of an earlier version is not installed() and is written again by sync() (on the upgrade,
+	 * pncp_upgrade_files()); ours() still recognises it by its Plugin Name, so it is replaced or removed.
 	 *
 	 * @return string
 	 */
 	public static function code() {
 		$dir      = trailingslashit( PNCP_DIR );
 		$basename = plugin_basename( PNCP_FILE );
+		$early    = var_export( $dir . 'includes/class-pncp-early.php', true ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Writes the path as PHP code.
 		return "<?php\n"
 			. "/**\n"
 			. ' * Plugin Name: ' . self::MARKER . "\n"
 			. " * Description: Created by ScrapeLock (setting \"Early check\"). Blocks known bots before the theme and the other plugins load. It is removed when the setting is turned off or ScrapeLock is deactivated.\n"
+			. " * Author: ScrapeLock\n"
+			. " *\n"
+			. " * This file only loads ScrapeLock's own early check from the plugin folder. To remove it, turn off the\n"
+			. " * \"Early check\" setting of ScrapeLock or deactivate ScrapeLock; deleting this file by hand is safe too.\n"
 			. " *\n"
 			. " * @package ScrapeLock\n"
 			. " */\n\n"
 			. "defined( 'ABSPATH' ) || exit;\n\n"
-			. '$pncp_early_dir = ' . var_export( $dir, true ) . ";\n" // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Writes the path as PHP code.
-			. "if ( is_readable( \$pncp_early_dir . 'includes/class-pncp-early.php' ) ) {\n"
-			. "\trequire_once \$pncp_early_dir . 'includes/class-pncp-early.php';\n"
-			. "\tPNCP_Early::run( \$pncp_early_dir, " . var_export( $basename, true ) . " );\n" // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Writes the basename as PHP code.
-			. "}\n"
-			. "unset( \$pncp_early_dir );\n";
+			. 'if ( is_readable( ' . $early . " ) ) {\n"
+			. "\trequire_once " . $early . ";\n"
+			. "\tPNCP_Early::run( " . var_export( $dir, true ) . ', ' . var_export( $basename, true ) . " );\n" // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Writes the folder and the basename as PHP code.
+			. "}\n";
 	}
 
 	/**
@@ -298,7 +311,8 @@ final class PNCP_Early {
 		$meta = PNCP_File_Owner::capture( $path );
 		$mode = null !== $meta ? $meta['mode'] : FS_CHMOD_FILE;
 		$code = self::code();
-		$tmp  = $path . '.' . wp_generate_password( 8, false ) . '.tmp';
+		// 3.12.11: no ".php" anywhere in its name (up to 3.12.10: scrapelock-early.php.RANDOM.tmp).
+		$tmp  = dirname( $path ) . '/scrapelock-early-' . wp_generate_password( 8, false ) . '.tmp';
 		if ( ! $filesystem->put_contents( $tmp, $code, $mode ) || (string) file_get_contents( $tmp ) !== $code ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
 			$filesystem->delete( $tmp );
 			return false;

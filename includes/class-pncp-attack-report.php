@@ -239,7 +239,7 @@ final class PNCP_Attack_Report {
 	private static function rows( $sql ) {
 		global $wpdb;
 		$suppress = $wpdb->suppress_errors( true );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Plugin table; $sql is prepared by the caller.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Plugin table; a runner for read queries: every caller passes the result of $wpdb->prepare().
 		$rows = (array) $wpdb->get_results( $sql, ARRAY_A );
 		$wpdb->suppress_errors( $suppress );
 		return $rows;

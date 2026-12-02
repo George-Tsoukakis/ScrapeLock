@@ -128,21 +128,19 @@ function fresh() {
 		self::$session_ok   = array();
 	} )->bindTo( null, 'PNCP_Lockdown' )();
 	// Ο φύλακας (3.3): η διεργασία των δοκιμών ζει πολύ (σε ένα πραγματικό αίτημα ο φύλακας διαβάζεται στην
-	// αρχή του), οπότε διαβάζεται ξανά από το αρχείο, όπως είναι τώρα: 3.4 με τις γενιές (gen, snap) και το
-	// υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων (PNCP_LOCKDOWN_SNAP_COPY). 3.4.1: χωρίς φύλακα, το
-	// υπογεγραμμένο αρχείο κλειδώματος διαβάζεται ξανά.
+	// αρχή του), οπότε διαβάζεται ξανά από τα αρχεία, όπως είναι τώρα: 3.4 με τις γενιές (gen, snap) και το
+	// υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων. 3.4.1: χωρίς φύλακα, το υπογεγραμμένο αρχείο
+	// κλειδώματος διαβάζεται ξανά.
 	clearstatcache();
+	// 3.12.11: ο φύλακας είναι σταθερό αρχείο· τα δεδομένα του (υπογεγραμμένη εγγραφή) στο guard.json και το αντίγραφο
+	// των ρυθμίσεων στο snapshot.json του ιδιωτικού φακέλου, διαβάζονται ξανά από τον δίσκο όταν χρειαστούν.
 	( function () {
-		$guard = is_readable( self::path() ) ? (string) file_get_contents( self::path() ) : '';
-		$json  = '' !== $guard ? self::guard_json() : null;
+		$json = self::ours( self::path() ) ? self::guard_json() : null;
 		if ( null !== $json ) {
 			$record        = self::guard_record( $json );
 			self::$current = null !== $record ? $record : self::record( false, 0 );
-			self::$copy    = false;
-			if ( preg_match( "/define\\( '" . self::COPY . "', '([A-Za-z0-9+\\/=]+)' \\)/", $guard, $m ) ) {
-				$data       = @unserialize( (string) base64_decode( $m[1], true ), array( 'allowed_classes' => false ) );
-				self::$copy = is_array( $data ) ? $data : false;
-			}
+			$copy          = self::read_snapshot_copy();
+			self::$copy    = is_array( $copy ) ? $copy : false;
 		} elseif ( defined( 'PNCP_LOCKDOWN_BEACON' ) ) {
 			// Ο φύλακας υπήρχε όταν ξεκίνησε η δοκιμή και σβήστηκε: όπως ένα αίτημα χωρίς φύλακα που δεν βρίσκει αρχείο.
 			self::$current = self::record( false, 0 );
@@ -295,7 +293,10 @@ foreach ( array( 'plugins.php', 'plugin-install.php', 'update-core.php', 'theme-
 	list( $code, $body ) = http( '/wp-admin/' . $screen );
 	t( "κλειδωμένο: /wp-admin/$screen απαγορεύεται", 403 === $code || false !== strpos( $body, 'not allowed' ), (string) $code );
 }
+// 3.13.0: το δικό του προφίλ ανοίγει (μόνο για ανάγνωση)· η σελίδα «The site is locked» στο προφίλ άλλου χρήστη.
 list( $code, $body ) = http( '/wp-admin/profile.php' );
+t( 'κλειδωμένο (3.13.0): το προφίλ του διαχειριστή ανοίγει, με ειδοποίηση «δεν αποθηκεύεται»', 200 === $code && false !== strpos( $body, 'id="your-profile"' ) && false !== strpos( $body, 'changes to it are not saved while the site is locked' ) && ! php_errors( $body ), (string) $code );
+list( $code, $body ) = http( '/wp-admin/user-edit.php?user_id=' . $editor_id );
 t( 'κλειδωμένο (2.8.1): αντί για «not allowed», σελίδα «The site is locked» με κουμπί ξεκλειδώματος', 403 === $code && false !== strpos( $body, '<title>The site is locked</title>' ) && false !== strpos( $body, 'class="pncp-locked"' ) && 1 === preg_match( '/<a class="pncp-locked-btn" href="[^"]*page=scrapelock(&#038;|&amp;|&)tab=lockdown"/', $body ) && false !== strpos( $body, 'Back to the Dashboard' ) && ! php_errors( $body ), (string) $code );
 t( 'κλειδωμένο (3.3.1): το στυλ της σελίδας από το καταχωρημένο assets/css/locked.css, όχι από <style> του plugin', 1 === preg_match( '#<link rel=.stylesheet. id=.pncp-locked-css. href=.[^\'"]*assets/css/locked\.css#', $body ) && false === strpos( $body, '.pncp-locked{' ) );
 t( 'κλειδωμένο (2.8.1): το μήνυμα του WordPress μόνο στην «Technical detail»', 1 === preg_match( '#<details><summary>Technical detail</summary><p>[^<]*not allowed to edit this user#', $body ) && 1 === substr_count( $body, 'not allowed to edit this user' ) );
@@ -563,10 +564,14 @@ foreach ( array( 'state', 'snapshot', 'options', 'admin' ) as $pncp_k ) {
 }
 add_filter( 'pre_wp_mail', '__return_false' );
 $pncp_guard = (string) @file_get_contents( PNCP_Seal::path() );
-// 3.4: ο φύλακας κρατά τα ενεργά plugins και το θέμα με ένα φίλτρο για τις τρεις επιλογές ('option_' . $option) και έχει
-// και υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων (PNCP_LOCKDOWN_SNAP_COPY).
-t( 'σφραγίδα: κλειδωμένο → ο φύλακας (mu-plugin) υπάρχει, υπογεγραμμένος, κρατά plugins και θέμα (3.4)', PNCP_Seal::guard_installed() && false !== strpos( $pncp_guard, 'PNCP_LOCKDOWN_BEACON' ) && false !== strpos( $pncp_guard, "add_filter( 'option_' . \$option" ) && false !== strpos( $pncp_guard, "foreach ( array( 'active_plugins', 'template', 'stylesheet' ) as \$option )" ) && '' === PNCP_Lockdown::tampered(), PNCP_Lockdown::tampered() );
-t( 'σφραγίδα (3.4): ο φύλακας έχει υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων', false !== strpos( $pncp_guard, "define( 'PNCP_LOCKDOWN_SNAP_COPY'" ) && ( function () {
+// 3.4: ο φύλακας κρατά τα ενεργά plugins και το θέμα με ένα φίλτρο για τις τρεις επιλογές ('option_' . $option) και
+// υπάρχει υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων. 3.12.11: ο φύλακας είναι το σταθερό αρχείο του plugin
+// (includes/lockdown/guard.php), τα δεδομένα στο guard.json και το αντίγραφο στο snapshot.json (JSON, όχι PHP).
+$pncp_gd = PNCP_Seal::read_guard_data();
+$pncp_gv = json_decode( (string) @file_get_contents( PNCP_Seal::guard_values_path() ), true ); // 3.13.0: τα plugins στον ιδιωτικό φάκελο.
+t( 'σφραγίδα: κλειδωμένο → ο φύλακας (mu-plugin) υπάρχει, ίδιος με το αρχείο του plugin, κρατά plugins και θέμα (3.12.11)', PNCP_Seal::guard_installed() && file_get_contents( PNCP_DIR . 'includes/lockdown/guard.php' ) === $pncp_guard && false !== strpos( $pncp_guard, 'PNCP_LOCKDOWN_BEACON' ) && false !== strpos( $pncp_guard, "add_filter( 'option_' . \$option" ) && false !== strpos( $pncp_guard, "foreach ( array( 'active_plugins', 'template', 'stylesheet' ) as \$option )" ) && '' === PNCP_Lockdown::tampered(), PNCP_Lockdown::tampered() );
+t( 'σφραγίδα (3.12.11): guard.json υπογεγραμμένο, με την εγγραφή του κλειδώματος, τα plugins στο guard-values.json (3.13.0)', is_array( $pncp_gd ) && ! empty( $pncp_gd['beacon']['locked'] ) && ! isset( $pncp_gd['values'] ) && in_array( plugin_basename( PNCP_FILE ), (array) ( $pncp_gv['data']['values']['active_plugins'] ?? array() ), true ) );
+t( 'σφραγίδα (3.4): υπογεγραμμένο αντίγραφο των προστατευμένων ρυθμίσεων δίπλα στον φύλακα (snapshot.json)', is_file( PNCP_Seal::snapshot_copy_path() ) && ( function () {
 	return null !== self::guard_copy();
 } )->bindTo( null, 'PNCP_Seal' )() );
 t( 'σφραγίδα: η κατάσταση στη βάση έχει υπογραφή', 64 === strlen( (string) ( raw_get( PNCP_Lockdown::OPTION )['sig'] ?? '' ) ) );
@@ -699,11 +704,11 @@ for ( $i = 0; $i < PNCP_Lockdown::MAX_FAILS; $i++ ) {
 	ld( 'unlock', array( 'code' => '000000' ) );
 }
 t( 'μετά από 5 λάθος κωδικούς, ούτε ο σωστός (15 λεπτά αναμονή)', 'wait' === ld( 'unlock', array( 'code' => app_code( $secret ) ) ) && PNCP_Lockdown::is_locked() );
-// 3.4: οι μετρητές είναι υπογεγραμμένοι, με αντίγραφο δίπλα στον φύλακα: 3.4.1 αρχείο PHP που σταματά στην πρώτη
-// γραμμή, στον δικό του φάκελο mu-plugins/scrapelock-lockdown-data/ (με index.php), όχι .json που σερβίρεται.
+// 3.4: οι μετρητές είναι υπογεγραμμένοι, με αντίγραφο δίπλα στον φύλακα: 3.12.11 fails.json στον ιδιωτικό φάκελο
+// (όνομα από τα κλειδιά) του mu-plugins/scrapelock-lockdown-data/, με index.html, και .htaccess που αρνείται.
 $pncp_ff = PNCP_Lockdown::fails_file();
 t( 'μετρητές (3.4): υπογεγραμμένοι στη βάση', is_array( get_site_option( PNCP_Lockdown::FAILS_OPTION ) ) && isset( get_site_option( PNCP_Lockdown::FAILS_OPTION )['sig'] ) );
-t( 'μετρητές (3.4.1): αντίγραφο στο mu-plugins/scrapelock-lockdown-data/fails.php, που σταματά στην πρώτη γραμμή', wp_normalize_path( WPMU_PLUGIN_DIR . '/scrapelock-lockdown-data/fails.php' ) === wp_normalize_path( $pncp_ff ) && is_file( $pncp_ff ) && 0 === strpos( (string) file_get_contents( $pncp_ff ), "<?php exit; ?>\n" ) && is_file( dirname( $pncp_ff ) . '/index.php' ) && ! file_exists( PNCP_Lockdown::fails_file_legacy() ) );
+t( 'μετρητές (3.12.11): αντίγραφο στο mu-plugins/scrapelock-lockdown-data/data-<hex>/fails.json (JSON)', 1 === preg_match( '#/scrapelock-lockdown-data/data-[0-9a-f]{20}/fails\.json$#', wp_normalize_path( $pncp_ff ) ) && 0 === strpos( wp_normalize_path( $pncp_ff ), wp_normalize_path( WPMU_PLUGIN_DIR ) ) && is_file( $pncp_ff ) && is_array( json_decode( (string) file_get_contents( $pncp_ff ), true ) ) && is_file( dirname( $pncp_ff ) . '/index.html' ) && is_file( dirname( $pncp_ff, 2 ) . '/.htaccess' ) && ! file_exists( PNCP_Lockdown::fails_file_legacy() ) );
 delete_site_option( PNCP_Lockdown::FAILS_OPTION );
 fresh();
 t( 'μετρητές (3.4): σβησμένοι στη βάση → μετρά το αντίγραφο, η αναμονή συνεχίζεται', 'wait' === ld( 'unlock', array( 'code' => app_code( $secret ) ) ) && PNCP_Lockdown::is_locked() && false !== strpos( wp_json_encode( get_site_option( PNCP_Lockdown::LOG_OPTION ) ), 'fails' ) );
@@ -965,7 +970,7 @@ if ( defined( 'PNCP_LOCKDOWN_BEACON' ) ) {
 	reset_fails( array( 1 ) );
 	t( 'κλείδωμα χωρίς φύλακα με το κουτάκι (3.4.1): υπογεγραμμένο αρχείο κλειδώματος στο uploads/scrapelock-lockdown/', 'locked' === ( $pncp_r = ld_here( 'lock', array( 'code' => app_code( $secret ), 'weak' => 1 ) ) ) && PNCP_Lockdown::is_locked() && ! PNCP_Seal::guard_installed() && 0 === strpos( PNCP_Seal::beacon_path(), untrailingslashit( wp_normalize_path( WP_CONTENT_DIR ) ) . '/uploads/scrapelock-lockdown/' ), $pncp_r . ' ' . PNCP_Seal::beacon_path() );
 	$pncp_bp = PNCP_Seal::beacon_path();
-	t( 'αρχείο κλειδώματος (3.4.1): σταματά στην πρώτη γραμμή, ο φάκελος με index.php και .htaccess που αρνείται', '' !== $pncp_bp && 0 === strpos( (string) file_get_contents( $pncp_bp ), "<?php exit; ?>\n" ) && is_file( dirname( $pncp_bp ) . '/index.php' ) && false !== strpos( (string) @file_get_contents( dirname( $pncp_bp ) . '/.htaccess' ), 'Require all denied' ) );
+	t( 'αρχείο κλειδώματος (3.12.11): lock.json στον ιδιωτικό φάκελο, οι φάκελοι με index.html και .htaccess που αρνείται', '' !== $pncp_bp && 'lock.json' === basename( $pncp_bp ) && is_array( json_decode( (string) file_get_contents( $pncp_bp ), true ) ) && is_file( dirname( $pncp_bp ) . '/index.html' ) && is_file( dirname( $pncp_bp, 2 ) . '/index.html' ) && false !== strpos( (string) @file_get_contents( dirname( $pncp_bp, 2 ) . '/.htaccess' ), 'Require all denied' ) );
 	t( 'αρχείο κλειδώματος (3.4.1): στο αρχείο του Κλειδώματος «without the guard file, with the signed lock file»', false !== strpos( wp_json_encode( get_site_option( PNCP_Lockdown::LOG_OPTION ) ), 'with the signed lock file' ) );
 	$pncp_ld = raw_get( PNCP_Lockdown::OPTION );
 	raw_set( PNCP_Lockdown::OPTION, null );
@@ -974,7 +979,7 @@ if ( defined( 'PNCP_LOCKDOWN_BEACON' ) ) {
 	t( '… η σωστή κατάσταση πίσω → όλα κανονικά', PNCP_Lockdown::is_locked() && '' === PNCP_Lockdown::tampered() );
 	// Μετρητές λάθος κωδικών: αντίγραφο δίπλα στο αρχείο κλειδώματος (3.4.1).
 	ld_here( 'unlock', array( 'code' => '000000', 'minutes' => 0 ) );
-	t( 'χωρίς φύλακα (3.4.1): οι μετρητές λάθος κωδικών έχουν αντίγραφο δίπλα στο αρχείο κλειδώματος', '' !== PNCP_Seal::beacon_fails_path() && is_file( PNCP_Seal::beacon_fails_path() ) && 0 === strpos( (string) file_get_contents( PNCP_Seal::beacon_fails_path() ), "<?php exit; ?>\n" ) );
+	t( 'χωρίς φύλακα (3.4.1): οι μετρητές λάθος κωδικών έχουν αντίγραφο δίπλα στο αρχείο κλειδώματος', '' !== PNCP_Seal::beacon_fails_path() && is_file( PNCP_Seal::beacon_fails_path() ) && 'fails.json' === basename( PNCP_Seal::beacon_fails_path() ) && is_array( json_decode( (string) file_get_contents( PNCP_Seal::beacon_fails_path() ), true ) ) );
 	reset_fails( array( 1 ) );
 	t( 'χωρίς φύλακα: ξεκλείδωμα «μέχρι να το κλειδώσω ξανά» → το αρχείο κλειδώματος φεύγει', 'unlocked' === ( $pncp_r = ld_here( 'unlock', array( 'code' => app_code( $secret ), 'minutes' => 0 ) ) ) && ! PNCP_Lockdown::is_locked() && '' === PNCP_Seal::beacon_path() && ! file_exists( $pncp_bp ), $pncp_r );
 	// 3.4.2: κανένας φάκελος για το αρχείο κλειδώματος (εδώ: αρχεία κάποιου άλλου με το όνομα των φακέλων).

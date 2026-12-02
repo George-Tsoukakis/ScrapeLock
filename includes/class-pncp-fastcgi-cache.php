@@ -237,7 +237,9 @@ final class PNCP_Fastcgi_Cache {
 		$m   = '(?:' . self::METHODS . ')';
 		// At most the scheme and the method (either order) before the host: "httpsGEThttpexample.com" is not
 		// example.com's. The host is matched without case ($http_host keeps the visitor's), the rest as written.
-		$lead = '^' . $sep . '(?:https?' . $sep . '(?:' . $m . $sep . ')?|' . $m . $sep . '(?:https?' . $sep . ')?)?';
+		$lead = '^' . $sep . '(?:https?' . $sep
+			. '(?:' . $m . $sep . ')?|'
+			. $m . $sep . '(?:https?' . $sep . ')?)?';
 		foreach ( $hosts as $host ) {
 			$host = strtolower( (string) $host );
 			if ( '' !== $host && preg_match( '#' . $lead . '(?i:' . preg_quote( $host, '#' ) . ')(?::\d+)?(?=$|[^A-Za-z0-9.\-])#', $key, $hit ) ) {

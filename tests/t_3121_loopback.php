@@ -258,7 +258,10 @@ t( 'S before: the self-test through the edge, unsigned: 403 fake_browser (the bu
 $args = PNCP_Server_Ips::sign( array( 'headers' => array() ), home_url( '/' ) );
 $tok  = isset( $args['headers'][ PNCP_Server_Ips::SIG_HEADER ] ) ? $args['headers'][ PNCP_Server_Ips::SIG_HEADER ] : '';
 t( 'S: requests to the site\'s own address carry X-ScrapeLock-Sig (time.nonce.hmac; 3.12.2: .hint)', 1 === preg_match( '/^\d{10}\.[0-9a-f]{24}\.[0-9a-f]{64}(?:\.[0-9a-f]{16})?$/', $tok ), $tok );
-t( 'S: ... and still the 3.11 header', isset( $args['headers'][ PNCP_Server_Ips::HEADER ] ) );
+t( 'S: ... 3.13.0: and no longer the 3.11 header (replayable)', ! isset( $args['headers'][ PNCP_Server_Ips::HEADER ] ) );
+$legacy = static function ( $time ) {
+	return $time . '.' . substr( hash_hmac( 'sha256', 'pncp-self|' . $time, (string) get_option( PNCP_Server_Ips::KEY_OPTION ) ), 0, 40 );
+};
 $other = PNCP_Server_Ips::sign( array( 'headers' => array() ), 'https://example.com/' );
 t( 'S: requests to other sites are not signed', ! isset( $other['headers'][ PNCP_Server_Ips::SIG_HEADER ] ) && ! isset( $other['headers'][ PNCP_Server_Ips::HEADER ] ) );
 $t2 = PNCP_Server_Ips::sign( array( 'headers' => array() ), home_url( '/' ) );
@@ -309,7 +312,7 @@ $bad = array(
 	// 3.12.2: "sent to another host" (a Host header the CDN wrote) is the site's request: t_3122_loopback.php.
 	'made for another host'             => array( PNCP_Server_Ips::sig_token( 'GET', 'https://evil.example/' ), '/', 'GET', 'evil.example' ),
 	'forged (another key)'              => array( $now . '.' . str_repeat( 'a', 24 ) . '.' . hash_hmac( 'sha256', 'pncp-sig|v1|GET|' . $own_host . '|/|' . $now . '|' . str_repeat( 'a', 24 ), 'not-the-key' ), $home_path, 'GET', $http_host ),
-	'a 3.11 token in the new header'    => array( $args['headers'][ PNCP_Server_Ips::HEADER ], $home_path, 'GET', $http_host ),
+	'a 3.11 token in the new header'    => array( $legacy( time() ), $home_path, 'GET', $http_host ),
 	'garbage'                           => array( 'x' . $tok, $home_path, 'GET', $http_host ),
 );
 foreach ( $bad as $label => $case ) {
@@ -375,6 +378,9 @@ PNCP_Early::sync();
 
 /* ---------- R. Redirects ---------- */
 test_lists();
+// 3.13.0: the stand-in server speaks plain http, and an https site does not sign http:// (t_31214_security.php):
+// this section runs as an http site.
+unset( $_SERVER['HTTPS'] );
 // A stand-in server on 127.0.0.1 (one of the site's host names, as home_url() is here): /redirect-out sends the
 // request on to localhost (another host), /redirect-in to /echo on 127.0.0.1, /echo answers with the headers.
 $echo_dir = sys_get_temp_dir() . '/pncp-echo3121-' . getmypid();
@@ -389,6 +395,7 @@ file_put_contents(
 $echo_srv = proc_open( array( PHP_BINARY, '-S', '0.0.0.0:8953', $echo_dir . '/router.php' ), array( array( 'file', '/dev/null', 'r' ), array( 'file', '/dev/null', 'w' ), array( 'file', '/dev/null', 'w' ) ), $echo_pipes );
 usleep( 700000 );
 $echo = static function ( $url ) {
+	unset( $_SERVER['HTTPS'] ); // 3.13.0: as an http site (as_request() of $valid_at sets it again).
 	$r = wp_remote_get( $url, array( 'timeout' => 10 ) );
 	$h = is_wp_error( $r ) ? null : json_decode( wp_remote_retrieve_body( $r ), true );
 	return is_array( $h ) ? $h : array( 'error' => is_wp_error( $r ) ? $r->get_error_message() : wp_remote_retrieve_body( $r ) );
@@ -419,6 +426,7 @@ proc_terminate( $echo_srv );
 proc_close( $echo_srv );
 wp_delete_file( $echo_dir . '/router.php' );
 rmdir( $echo_dir );
+$_SERVER['HTTPS'] = 'on';
 
 /* ---------- P. The pre-cache check ---------- */
 test_lists();
@@ -444,7 +452,7 @@ foreach ( new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $pc_dir
 	}
 }
 t( 'P: the key is in no file of the data folder (uploads: Nginx serves any file whose name is known)', ! $in_data, implode( ', ', $in_data ) );
-t( 'P: the line in wp-config.php passes it to the check', false !== strpos( (string) file_get_contents( $config_file ), "PNCP_Precheck_Runtime::boot( '" . $pc_dir . "', '" . $key . "' );" ) );
+t( 'P: the line in wp-config.php passes it to the check', false !== strpos( (string) file_get_contents( $config_file ), "PNCP_Precheck_Runtime::boot(\n\t\t'" . $pc_dir . "', // The data folder.\n\t\t'" . $key . "'" ) ); // 3.12.11: on lines of their own.
 
 $c             = PNCP_Precheck_Runtime::load( $pc_dir );
 $c['self_key'] = $key; // As boot() adds it.
@@ -490,8 +498,7 @@ t( 'P HTTP: signed: the cached page', '200 cached' === $got, $got );
 t( 'P HTTP: the same signature again (replayed): 403', '403' === $cached( array( 'X-ScrapeLock-Sig' => $tok ) ) );
 t( 'P HTTP: expired: 403', '403' === $cached( array( 'X-ScrapeLock-Sig' => sig( '/cached-page/', 'GET', time() - 120 ) ) ) );
 t( 'P HTTP: made for another path: 403', '403' === $cached( array( 'X-ScrapeLock-Sig' => sig( '/' ) ) ) );
-$old = PNCP_Server_Ips::sign( array( 'headers' => array() ), home_url( '/cached-page/' ) );
-$got = $cached( array( 'X-ScrapeLock-Self' => $old['headers'][ PNCP_Server_Ips::HEADER ] ) );
+$got = $cached( array( 'X-ScrapeLock-Self' => time() . '.' . substr( hash_hmac( 'sha256', 'pncp-self|' . time(), (string) get_option( PNCP_Server_Ips::KEY_OPTION ) ), 0, 40 ) ) );
 t( 'P HTTP: only the 3.11 header (X-ScrapeLock-Self), no User-Agent: 403', '403' === $got, $got );
 // "Only through the CDN" (with a secret): the server's request straight to the origin.
 settings( array( 'cdn_secret' => 'stage-secret-1234567890' ) );

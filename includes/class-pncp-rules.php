@@ -41,6 +41,21 @@ final class PNCP_Rules {
 	const BLOCK_REGEX = '^[01]*1[01]*:0:(0[01]|21)$';
 
 	/**
+	 * 3.13.0: for how many days the official Google / Bing ranges written into the Nginx rules refuse fake crawlers
+	 * (nginx_crawler_geo()). The rules are copied by hand: after that, a range Google or Bing added since must not be
+	 * refused, so the line stops refusing and WordPress (with the current lists and the DNS) decides again.
+	 */
+	const CRAWLER_DAYS = 30;
+
+	/**
+	 * 3.13.0: the search engines of the Nginx geo (nginx_crawler_geo()): its value => the crawler family and list.
+	 */
+	const CRAWLER_CODES = array(
+		'g' => 'google',
+		'b' => 'bing',
+	);
+
+	/**
 	 * Platforms that load images from your site (hotlinking allowed).
 	 *
 	 * @return string[]
@@ -268,7 +283,8 @@ final class PNCP_Rules {
 			$exact    = '=' === substr( $word, 0, 1 ); // "=node": the whole User-Agent.
 			$quoted[] = ( $exact ? '^' : '' ) . str_replace( array( ' ', '"' ), array( '\\s', '' ), preg_quote( $exact ? substr( $word, 1 ) : $word, '#' ) ) . ( $exact ? '$' : '' );
 		}
-		return '(' . implode( '|', $quoted ) . ')';
+		// 3.12.11: a name that host malware scanners take alone for a phishing kit is not spelled out in the file.
+		return PNCP_Bots::unspell( '(' . implode( '|', $quoted ) . ')', 'regex' );
 	}
 
 	/**
@@ -572,29 +588,48 @@ final class PNCP_Rules {
 		}
 		$ua   = isset( $request['ua'] ) ? (string) $request['ua'] : ( isset( $headers['user-agent'] ) ? $headers['user-agent'] : '' );
 		$path = isset( $request['path'] ) && '' !== (string) $request['path'] ? (string) $request['path'] : '/';
+		$raw  = $path; // 3.13.0: Nginx's $request_uri (path and query, as sent).
 		$path = (string) rawurldecode( (string) wp_parse_url( $path, PHP_URL_PATH ) ); // Nginx's $uri: decoded, no query.
 		$path = '' === $path ? '/' : $path;
 		// 3.12.4: part 2 answers its check address at server level, before every other line.
 		if ( self::nginx_check_path() === $path ) {
 			return null;
 		}
+		$forward = '';
+		foreach ( self::FORWARD_HEADERS as $header ) {
+			$forward .= isset( $headers[ strtolower( $header ) ] ) ? $headers[ strtolower( $header ) ] : '';
+		}
+		$remote = PNCP_Ip::normalize( isset( $request['remote'] ) ? (string) $request['remote'] : '' );
+		$geo    = '0';
+		foreach ( self::CRAWLER_CODES as $code => $list ) {
+			if ( '0' === $geo && '' !== $remote && isset( self::nginx_crawler_families()[ $code ] ) && PNCP_Ip::in_any( $remote, PNCP_Ip::list_of( $list ) ) ) {
+				$geo = $code;
+			}
+		}
 		$fields = array(
 			'ua'             => $ua,
 			'uri'            => $path,
+			'request_uri'    => $raw,
 			'https'          => ! empty( $request['https'] ) ? 'on' : '',
 			'sec_fetch_mode' => isset( $headers['sec-fetch-mode'] ) ? $headers['sec-fetch-mode'] : '',
 			'sec_ch_ua'      => isset( $headers['sec-ch-ua'] ) ? $headers['sec-ch-ua'] : '',
+			// 3.13.0: the geo of the official crawler ranges, the dates map (the rules are evaluated as written now)
+			// and whether a proxy passed the request on.
+			'crawler_ip'     => $geo,
+			'crawlers_on'    => '1',
+			'fwd'            => '' === $forward ? '0' : '1',
 		);
 		$values = array();
 		$which  = array();
 		foreach ( self::nginx_maps() as $name => $map ) {
-			$got             = self::nginx_map_value( $map, $fields );
+			$got = self::nginx_map_value( $map, $fields );
+			// 3.13.0: a map whose default is another map's variable (open_path: the payment callbacks).
+			if ( -1 === $got['entry'] && isset( $map['default'] ) && 0 === strpos( (string) $map['default'], '$pncp_' ) ) {
+				$other        = substr( (string) $map['default'], strlen( '$pncp_' ), - ( strlen( self::nginx_id() ) + 1 ) );
+				$got['value'] = isset( $values[ $other ] ) ? $values[ $other ] : '0';
+			}
 			$values[ $name ] = $got['value'];
 			$which[ $name ]  = $got['entry'];
-		}
-		$forward = '';
-		foreach ( self::FORWARD_HEADERS as $header ) {
-			$forward .= isset( $headers[ strtolower( $header ) ] ) ? $headers[ strtolower( $header ) ] : '';
 		}
 		$self   = self::self_value( isset( $request['remote'] ) ? (string) $request['remote'] : '', $headers );
 		$checks = '';
@@ -639,6 +674,12 @@ final class PNCP_Rules {
 				$referer = isset( $headers['referer'] ) ? $headers['referer'] : '';
 				if ( '' === $referer || self::referer_allowed( $referer ) ) {
 					return null;
+				}
+			}
+			if ( 'hotlink_original' === $location['rule'] ) {
+				$referer = isset( $headers['referer'] ) ? $headers['referer'] : '';
+				if ( '' !== $referer && self::referer_allowed( $referer ) ) {
+					return null; // 3.13.0: as "hotlink", but without a Referer it is refused.
 				}
 			}
 			return '' === $location['rule'] ? null : array(
@@ -704,12 +745,29 @@ final class PNCP_Rules {
 				'code'  => 403,
 			);
 		}
+		if ( ! empty( $s['hotlink_originals'] ) ) {
+			$out[] = array(
+				'regex' => self::hotlink_original_regex(),
+				'rule'  => 'hotlink_original',
+				'code'  => 403,
+			);
+		}
 		$out[] = array(
 			'regex' => self::hotlink_regex(),
 			'rule'  => 'hotlink',
 			'code'  => 403,
 		);
 		return $out;
+	}
+
+	/**
+	 * 3.13.0: the path of the full-size originals for "refuse full-size originals requested without a Referer": an
+	 * image in uploads whose name has no size made by WordPress (-300x200).
+	 *
+	 * @return string
+	 */
+	private static function hotlink_original_regex() {
+		return '^' . preg_quote( self::uploads_path(), '#' ) . '/(?:[^/]+/)*(?![^/]*-[0-9]+x[0-9]+\.[a-z0-9]+$)[^/]+\.(jpe?g|png|webp|gif|avif)$';
 	}
 
 	/**
@@ -758,6 +816,8 @@ final class PNCP_Rules {
 			'version_file'   => __( 'hide versions', 'scrapelock' ),
 			'upload_php'     => __( 'no PHP in the uploads folder', 'scrapelock' ),
 			'hotlink'        => __( 'image hotlinking', 'scrapelock' ),
+			'hotlink_original' => __( 'full-size original without a Referer', 'scrapelock' ),
+			'fake_crawler'     => __( 'fake search engine', 'scrapelock' ),
 		);
 		return isset( $labels[ $rule ] ) ? $labels[ $rule ] : (string) $rule;
 	}
@@ -787,7 +847,7 @@ final class PNCP_Rules {
 		$maps     = self::nginx_maps();
 		foreach ( $maps as $name => $map ) {
 			$lines[] = 'map ' . $map['key'] . ' $' . self::nv( $name ) . ' {';
-			$lines[] = '    default 0;';
+			$lines[] = '    default ' . ( isset( $map['default'] ) ? $map['default'] : '0' ) . ';';
 			foreach ( $map['entries'] as $entry ) {
 				if ( ! empty( $entry[2] ) ) {
 					$volatile[ count( $lines ) ] = true; // 3.12.6: a verification file (see nginx_maps()).
@@ -817,6 +877,19 @@ final class PNCP_Rules {
 		}
 		$lines[] = '}';
 		$lines[] = 'map "' . self::nginx_forward_key() . '" $' . self::nv( 'fwd' ) . ' { default 1; "" 0; }';
+		$lines   = array_merge( $lines, self::nginx_cdn_only_maps( $s ) ); // 3.13.0.
+		// 3.13.0: the official Google / Bing ranges and the dates they are used on (map fake_crawler above).
+		$geo = self::nginx_crawler_geo();
+		if ( $geo ) {
+			$lines[]                     = '# The official addresses of Google (g) and Bing (b), as ScrapeLock has them today: a Googlebot or Bingbot';
+			$volatile[ count( $lines ) ] = true; // The date.
+			$lines[]                     = '# from another address is refused (only when no proxy passed the request on), until ' . gmdate( 'Y-m-d', time() + ( self::CRAWLER_DAYS - 2 ) * DAY_IN_SECONDS ) . '.';
+			$lines[]                     = '# Copy these rules again before then: afterwards they stop refusing, and WordPress decides as before.';
+			foreach ( $geo as $line ) {
+				$volatile[ count( $lines ) ] = true;
+				$lines[]                     = $line;
+			}
+		}
 		$checks  = self::nginx_block_vars();
 		if ( $checks ) {
 			// One variable for the server { } part: blocked when a check says so, except on the open paths and for
@@ -854,6 +927,62 @@ final class PNCP_Rules {
 		// Lets the plugin see that this part is installed and matches the current settings.
 		$lines[] = 'map $host $' . self::nv( 'rules' ) . ' { default "' . self::nginx_hash( array_diff_key( $lines, $volatile ) ) . '"; }';
 		return implode( "\n", $lines ) . "\n";
+	}
+
+	/**
+	 * 3.13.0: the placeholder of the CDN shared secret in the server rules. The Server rules tab shows it, so the
+	 * secret is never printed on a page; `wp scrapelock rules install` writes the secret in its place.
+	 */
+	const SECRET_SLOT = 'YOUR_CDN_SECRET';
+
+	/**
+	 * 3.13.0: does "Only through the CDN" go into the server rules? While it is in effect (PNCP_Origin::active()).
+	 *
+	 * @param array<string, mixed> $s Settings.
+	 * @return bool
+	 */
+	public static function cdn_only_rules( $s ) {
+		return class_exists( 'PNCP_Origin' ) && PNCP_Origin::active( $s );
+	}
+
+	/**
+	 * 3.13.0: "Only through the CDN" for Nginx, part 1 (maps in http { }). WordPress refuses the requests without
+	 * the secret only when they reach PHP: a page from the fastcgi cache or a static file is served by Nginx
+	 * itself, to anyone who sends the request straight to the server's address. With these maps and the line in
+	 * part 2, Nginx refuses them first. Let through: requests with the secret, the server itself (the geo of its
+	 * addresses), the "Always allowed IPs", Let's Encrypt (/.well-known/acme-challenge/) and wp-cron.php.
+	 *
+	 * @param array<string, mixed> $s Settings.
+	 * @return string[]
+	 */
+	private static function nginx_cdn_only_maps( $s ) {
+		if ( ! self::cdn_only_rules( $s ) ) {
+			return array();
+		}
+		$lines   = array();
+		$lines[] = '# "Only through the CDN": requests without the CDN secret in X-ScrapeLock-CDN are refused (line in part 2),';
+		$lines[] = '# also pages of the fastcgi cache and static files, which never reach WordPress. Put your secret (Bots → Real';
+		$lines[] = '# visitor IP) in place of ' . self::SECRET_SLOT . ', or install with "wp scrapelock rules install", which does it. The file';
+		$lines[] = '# then holds the secret: keep it readable only by root and Nginx (chmod 640), outside every folder Nginx serves.';
+		$lines[] = 'map $http_x_scrapelock_cdn $' . self::nv( 'cdn_ok' ) . ' { default 0; "' . self::SECRET_SLOT . '" 1; }';
+		$lines[] = 'map $uri $' . self::nv( 'cdn_open' ) . ' { default 0; "~^/\.well-known/acme-challenge/" 1; "~/wp-cron\.php$" 1; }';
+		$allow   = array();
+		foreach ( PNCP_Options::parse_list( $s['allow_ips'] ) as $range ) {
+			$range = trim( (string) $range );
+			if ( null !== self::self_entry( $range ) ) {
+				$allow[] = self::self_entry( $range )[0];
+			}
+		}
+		$lines[] = 'geo $' . self::nv( 'cdn_allow' ) . ' {';
+		$lines[] = '    default 0;';
+		foreach ( array_unique( $allow ) as $range ) {
+			$lines[] = '    ' . $range . ' 1;';
+		}
+		$lines[] = '}';
+		// "<secret><open path><allowed IP>:<self><forwarded>": 0 = let through. 1x = a public address of the server; 20 =
+		// a loopback or private one that no proxy passed on.
+		$lines[] = 'map "$' . self::nv( 'cdn_ok' ) . '$' . self::nv( 'cdn_open' ) . '$' . self::nv( 'cdn_allow' ) . ':$' . self::nv( 'self' ) . '$' . self::nv( 'fwd' ) . '" $' . self::nv( 'not_cdn' ) . ' { default 1; "~^1" 0; "~^.1" 0; "~^..1" 0; "~:1.$" 0; "~:20$" 0; }';
+		return $lines;
 	}
 
 	/**
@@ -896,7 +1025,19 @@ final class PNCP_Rules {
 				'entries' => $entries,
 			);
 		}
-		if ( ( $s['block_bots'] && self::bots() ) || $s['block_headless'] ) {
+		$crawlers = self::nginx_crawler_families();
+		if ( ( $s['block_bots'] && self::bots() ) || $s['block_headless'] || $crawlers ) {
+			// 3.13.0: a payment gateway's callback to WooCommerce (PNCP_Bots::is_payment_webhook()) is never refused by
+			// these rules: it counts as an open path (the default of the open_path map below). Only while WooCommerce
+			// is active: WooCommerce answers it and stops, so it never gets a page.
+			$hooks = self::nginx_webhook_entries();
+			if ( $hooks ) {
+				$maps['webhook'] = array(
+					'key'     => '$request_uri',
+					'fields'  => array( 'request_uri' ),
+					'entries' => $hooks,
+				);
+			}
 			// robots.txt and llms.txt stay open for every bot: it must be able to read the rules it is asked to follow.
 			$maps['open_path'] = array(
 				'key'     => '$uri',
@@ -907,6 +1048,9 @@ final class PNCP_Rules {
 					array( self::nginx_check_path(), '1' ),
 				),
 			);
+			if ( $hooks ) {
+				$maps['open_path']['default'] = '$' . self::nv( 'webhook' );
+			}
 			// 3.12.6: the verification files (PNCP_Verify_Files), while they are there. Left out of the fingerprint
 			// (a third value, "volatile"): a file that stays a day must not make the rules "out of date" twice.
 			foreach ( array_keys( PNCP_Verify_Files::paths() ) as $path ) {
@@ -928,6 +1072,23 @@ final class PNCP_Rules {
 					array( '"~^on\\|\\|\\|.*\\b(Chrome|Chromium)/(9[0-9]|[1-9][0-9]{2})\\."', '1' ),
 					array( '"~^on\\|\\|[^|]*\\|.*\\bFirefox/(9[0-9]|[1-9][0-9]{2})\\."', '1' ),
 				),
+			);
+		}
+		if ( $crawlers ) {
+			// 3.13.0: Googlebot / Bingbot from an address outside the official list of its search engine (the geo
+			// $crawler_ip, written with the lists, see nginx_crawler_geo()): refused before the page cache, as the
+			// pre-cache check and WordPress refuse it. Only while the lists written are recent ($crawlers_on: the
+			// dates of the next CRAWLER_DAYS days; afterwards the line lets them through and WordPress decides), and
+			// only for a request that came straight from the visitor ($fwd = 0): behind a CDN or proxy, $remote_addr
+			// is not the visitor unless real_ip is set, and a real crawler must never be refused for that.
+			$entries = array();
+			foreach ( $crawlers as $code => $agents ) {
+				$entries[] = array( '"~*^[^' . $code . ']\\|1\\|0\\|.*' . self::nginx_alternation( $agents ) . '"', '1' );
+			}
+			$maps['fake_crawler'] = array(
+				'key'     => '"$' . self::nv( 'crawler_ip' ) . '|$' . self::nv( 'crawlers_on' ) . '|$' . self::nv( 'fwd' ) . '|$http_user_agent"',
+				'fields'  => array( 'crawler_ip', 'crawlers_on', 'fwd', 'ua' ),
+				'entries' => $entries,
 			);
 		}
 		if ( self::private_regexes() ) {
@@ -958,7 +1119,98 @@ final class PNCP_Rules {
 		if ( $s['block_headless'] ) {
 			$vars[] = '$' . self::nv( 'fake_browser' );
 		}
+		if ( self::nginx_crawler_families() ) {
+			$vars[] = '$' . self::nv( 'fake_crawler' ); // 3.13.0.
+		}
 		return $vars;
+	}
+
+	/**
+	 * 3.13.0: the search engines whose fakes the Nginx rules refuse: code in the geo => their User-Agents. Only with
+	 * "Block fake search engines" on, for Google ("g") and Bing ("b") while their official list is loaded and was
+	 * refreshed within the last week (PNCP_Ip::list_stale()). Filter `pncp_nginx_fake_crawlers` (false = none).
+	 *
+	 * @return array<string, string[]>
+	 */
+	private static function nginx_crawler_families() {
+		$s = PNCP_Options::get();
+		if ( empty( $s['enabled'] ) || empty( $s['block_fake_crawlers'] ) || ! apply_filters( 'pncp_nginx_fake_crawlers', true ) ) {
+			return array();
+		}
+		$out      = array();
+		$families = PNCP_Bots::crawler_families();
+		foreach ( self::CRAWLER_CODES as $code => $family ) {
+			if ( isset( $families[ $family ] ) && PNCP_Ip::list_of( $family ) && ! PNCP_Ip::list_stale( $family ) ) {
+				$out[ $code ] = $families[ $family ]['ua'];
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.13.0: the lines of the geo of the official Google / Bing ranges and of the map of the dates they are used on
+	 * (nginx_maps(), fake_crawler), for part 1. Left out of the fingerprint: the lists change on their own.
+	 *
+	 * @return string[]
+	 */
+	private static function nginx_crawler_geo() {
+		$families = self::nginx_crawler_families();
+		if ( ! $families ) {
+			return array();
+		}
+		$names = self::CRAWLER_CODES;
+		$lines = array( 'geo $' . self::nv( 'crawler_ip' ) . ' {', '    default 0;' );
+		foreach ( array_keys( $families ) as $code ) {
+			$seen = array();
+			foreach ( PNCP_Ip::list_of( $names[ $code ] ) as $range ) {
+				$range = trim( (string) $range );
+				if ( PNCP_Ip::valid_range( $range ) ) {
+					$range = PNCP_Options::unmap_range( $range );
+					if ( ! isset( $seen[ $range ] ) ) {
+						$seen[ $range ] = true;
+						$lines[]        = '    ' . $range . ' ' . $code . ';';
+					}
+				}
+			}
+		}
+		$lines[] = '}';
+		$days    = array();
+		$now     = time();
+		for ( $i = 0; $i < self::CRAWLER_DAYS; $i++ ) {
+			$days[] = gmdate( 'Y-m-d', $now + ( $i - 1 ) * DAY_IN_SECONDS ); // From yesterday: the server's local time.
+		}
+		$lines[] = 'map $time_iso8601 $' . self::nv( 'crawlers_on' ) . ' { default 0; "~^(?:' . implode( '|', $days ) . ')T" 1; }';
+		return $lines;
+	}
+
+	/**
+	 * 3.13.0: the entries of the Nginx map of payment gateway callbacks ($request_uri, PNCP_Bots::payment_webhooks()),
+	 * [] when WooCommerce is not active.
+	 *
+	 * @return array<int, array{0:string, 1:string}>
+	 */
+	private static function nginx_webhook_entries() {
+		if ( ! (bool) apply_filters( 'pncp_payment_webhooks_active', class_exists( 'WooCommerce' ) ) ) {
+			return array();
+		}
+		$hooks = PNCP_Bots::payment_webhooks();
+		$out   = array();
+		foreach ( $hooks['query'] as $name ) {
+			$out[] = array( '"~*[?&]' . preg_quote( $name, '#' ) . '=[^&]"', '1' );
+		}
+		foreach ( $hooks['paths'] as $part ) {
+			$out[] = array( '"~*^[^?]*' . preg_quote( $part, '#' ) . '"', '1' );
+		}
+		if ( $hooks['rest'] ) {
+			$routes = array();
+			foreach ( $hooks['rest'] as $route ) {
+				$routes[] = preg_quote( ltrim( $route, '/' ), '#' );
+			}
+			$alt   = '(?:' . implode( '|', $routes ) . ')';
+			$out[] = array( '"~*^[^?]*/' . preg_quote( trim( rest_get_url_prefix(), '/' ), '#' ) . '/' . $alt . '"', '1' );
+			$out[] = array( '"~*[?&]rest_route=(?:/|%2F)' . $alt . '"', '1' );
+		}
+		return $out;
 	}
 
 	/**
@@ -992,6 +1244,14 @@ final class PNCP_Rules {
 		$lines[] = '# { rewrite ... }, common on aaPanel, BT Panel and CloudPanel) runs before any location. Keep these lines ABOVE it.';
 		$lines[] = 'if ($uri = ' . self::nginx_arg( self::nginx_check_path() ) . ') { return 200 "$' . self::nv( 'rules' ) . ' ' . self::HASH_SLOT . '\\n"; }';
 		$lines[] = '';
+		if ( self::cdn_only_rules( $s ) ) {
+			// 3.13.0: "Only through the CDN" before the fastcgi cache and the static files (maps in part 1).
+			$lines[] = '# "Only through the CDN": 403 for requests that went around the CDN (no secret), BEFORE the fastcgi cache and';
+			$lines[] = '# static files. Keep it ABOVE every location and above try_files / fastcgi_cache. If the CDN stops sending the';
+			$lines[] = '# secret, remove this line (and add define( \'SCRAPELOCK_CDN_ONLY\', false ); to wp-config.php).';
+			$lines[] = 'if ($' . self::nv( 'not_cdn' ) . ') { return 403; }';
+			$lines[] = '';
+		}
 		if ( self::nginx_block_vars() ) {
 			$lines[] = '# Blocks bots' . ( $s['block_headless'] ? ' and fake browsers' : '' ) . ' BEFORE the page cache (FastCGI cache, WP Rocket, WP Super Cache), also';
 			$lines[] = '# for files that never reach WordPress (e.g. scanners asking for .php files). robots.txt / llms.txt stay open.';
@@ -1056,15 +1316,24 @@ final class PNCP_Rules {
 			$lines[] = 'location ~* ' . self::nginx_arg( self::upload_php_regex() ) . ' { deny all; }';
 			$lines[] = '';
 		}
-		$lines[] = '# Hotlink: images load only from your site and from search engines / price comparison platforms.';
-		$lines[] = '# (If a location for images already exists, e.g. for expires, put the two lines inside it.)';
-		$lines[] = 'location ~* ' . self::nginx_arg( self::hotlink_regex() ) . ' {';
 		// The domain as regex: as a plain name it would clash with server_names ("conflicting parameter" in nginx -t).
 		// Quoted: "google." becomes [a-z]{2,3}, and an unquoted { starts a block for Nginx (nginx -t fails).
 		$allowed = array();
 		foreach ( self::hotlink_allowed() as $domain ) {
 			$allowed[] = '"~^' . self::referer_host_regex( $domain ) . '"';
 		}
+		if ( ! empty( $s['hotlink_originals'] ) ) {
+			// 3.13.0: full-size originals need a Referer (no "none"): scrapers that download them send none.
+			$lines[] = '# Hotlink, full-size originals (no -300x200 in the name): only with a Referer of your site or an allowed';
+			$lines[] = '# platform. ABOVE the next location: Nginx uses the first regex location that matches.';
+			$lines[] = 'location ~* ' . self::nginx_arg( self::hotlink_original_regex() ) . ' {';
+			$lines[] = '    valid_referers blocked server_names ~^([^/]*\\.)?' . self::nginx_referer( $host ) . '(:|/|$) ' . implode( ' ', $allowed ) . ';';
+			$lines[] = '    if ($invalid_referer) { return 403; }';
+			$lines[] = '}';
+		}
+		$lines[] = '# Hotlink: images load only from your site and from search engines / price comparison platforms.';
+		$lines[] = '# (If a location for images already exists, e.g. for expires, put the two lines inside it.)';
+		$lines[] = 'location ~* ' . self::nginx_arg( self::hotlink_regex() ) . ' {';
 		$lines[] = '    valid_referers none blocked server_names ~^([^/]*\\.)?' . self::nginx_referer( $host ) . '(:|/|$) ' . implode( ' ', $allowed ) . ';';
 		$lines[] = '    if ($invalid_referer) { return 403; }';
 		$lines[] = '}';
@@ -1222,14 +1491,37 @@ final class PNCP_Rules {
 			$lines[] = '</IfModule>';
 		}
 		$not_self = 'RewriteCond %{ENV:PNCP_SELF} !^1$';
+		if ( self::cdn_only_rules( $s ) ) {
+			// 3.13.0: "Only through the CDN" for what Apache serves itself (static files, a page cache that WP Rocket
+			// or another plugin serves from .htaccess): requests without the secret are refused first.
+			$lines[] = '# "Only through the CDN": 403 for requests without the CDN secret, also static files. Put your secret (Bots →';
+			$lines[] = '# Real visitor IP) in place of ' . self::SECRET_SLOT . ', or install with "wp scrapelock rules install". Keep this block';
+			$lines[] = '# above the page cache\'s rules. If the CDN stops sending the secret, remove these lines.';
+			$lines[] = $not_self;
+			$lines[] = 'RewriteCond %{HTTP:X-ScrapeLock-CDN} !=' . self::SECRET_SLOT;
+			$lines[] = 'RewriteCond %{REQUEST_URI} !^/\.well-known/acme-challenge/';
+			$lines[] = 'RewriteCond %{REQUEST_URI} !/wp-cron\.php$';
+			foreach ( PNCP_Options::parse_list( $s['allow_ips'] ) as $range ) {
+				$entry = self::self_entry( trim( (string) $range ) );
+				if ( null !== $entry && false === strpos( $entry[0], '/' ) ) {
+					$lines[] = 'RewriteCond %{REMOTE_ADDR} !^' . str_replace( '.', '\\.', $entry[0] ) . '$';
+				}
+			}
+			$lines[] = 'RewriteRule .* - [F,L]';
+		}
 		// 3.12.6: the verification files, after each condition of the open paths, outside the fingerprint.
 		$verify = array();
 		foreach ( array_keys( PNCP_Verify_Files::paths() ) as $path ) {
 			$verify[] = preg_quote( $path, '#' );
 		}
 		$open_more = $verify ? 'RewriteCond %{REQUEST_URI} !^(?:' . implode( '|', $verify ) . ')$' : '';
-		$add_open  = static function () use ( &$lines, &$volatile, $open, $open_more ) {
+		// 3.13.0: the payment gateways' callbacks to WooCommerce are never refused (as in the Nginx rules).
+		$open_hooks = self::apache_webhook_conditions();
+		$add_open   = static function () use ( &$lines, &$volatile, $open, $open_more, $open_hooks ) {
 			$lines[] = $open;
+			foreach ( $open_hooks as $condition ) {
+				$lines[] = $condition;
+			}
 			if ( '' !== $open_more ) {
 				$volatile[ count( $lines ) ] = true;
 				$lines[]                     = $open_more;
@@ -1296,6 +1588,15 @@ final class PNCP_Rules {
 			$lines[] = '# No PHP in the uploads folder (ScrapeLock also writes this into the .htaccess of the uploads folder).';
 			$lines[] = 'RewriteRule ' . self::apache_regex( self::upload_php_regex() ) . ' - [F,NC,L]';
 		}
+		if ( ! empty( $s['hotlink_originals'] ) ) {
+			// 3.13.0: full-size originals (no -300x200 in the name) also need a Referer.
+			$lines[] = '# Image hotlinking, full-size originals: only with a Referer of your site or an allowed platform.';
+			$lines[] = 'RewriteCond %{HTTP_REFERER} !^https?://([^/]+\.)?' . preg_quote( $host, '#' ) . '(:[0-9]+)?(/|$) [NC]';
+			foreach ( self::hotlink_allowed() as $domain ) {
+				$lines[] = 'RewriteCond %{HTTP_REFERER} !^https?://' . self::referer_host_regex( $domain ) . ' [NC]';
+			}
+			$lines[] = 'RewriteRule ' . self::apache_regex( self::hotlink_original_regex() ) . ' - [F,NC,L]';
+		}
 		$lines[] = '# Image hotlinking.';
 		$lines[] = 'RewriteCond %{HTTP_REFERER} !^$';
 		$lines[] = 'RewriteCond %{HTTP_REFERER} !^https?://([^/]+\.)?' . preg_quote( $host, '#' ) . '(:[0-9]+)?(/|$) [NC]';
@@ -1322,6 +1623,34 @@ final class PNCP_Rules {
 		$lines[] = '</IfModule>';
 		$lines[] = '# END ScrapeLock';
 		return implode( "\n", $lines ) . "\n";
+	}
+
+	/**
+	 * 3.13.0: the Apache conditions that leave out the payment gateways' callbacks (PNCP_Bots::payment_webhooks()),
+	 * [] when WooCommerce is not active.
+	 *
+	 * @return string[]
+	 */
+	private static function apache_webhook_conditions() {
+		if ( ! (bool) apply_filters( 'pncp_payment_webhooks_active', class_exists( 'WooCommerce' ) ) ) {
+			return array();
+		}
+		$hooks = PNCP_Bots::payment_webhooks();
+		$out   = array();
+		foreach ( $hooks['query'] as $name ) {
+			$out[] = 'RewriteCond %{QUERY_STRING} !(?:^|&)' . preg_quote( $name, '#' ) . '=[^&] [NC]';
+		}
+		$parts = array();
+		foreach ( $hooks['paths'] as $part ) {
+			$parts[] = preg_quote( $part, '#' );
+		}
+		foreach ( $hooks['rest'] as $route ) {
+			$parts[] = '/' . preg_quote( trim( rest_get_url_prefix(), '/' ), '#' ) . '/' . preg_quote( ltrim( $route, '/' ), '#' );
+		}
+		if ( $parts ) {
+			$out[] = 'RewriteCond %{REQUEST_URI} !(?:' . implode( '|', $parts ) . ') [NC]';
+		}
+		return $out;
 	}
 
 	/**

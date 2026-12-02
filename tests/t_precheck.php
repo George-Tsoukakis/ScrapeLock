@@ -224,8 +224,24 @@ sleep( 3 );
 same_minute();
 $c = codes( '/cached-page/', visitor( '66.249.66.1', array( 'User-Agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' ) ), 8 );
 t( 'Googlebot από IP της επίσημης λίστας: δεν μετράει', ! in_array( 429, $c, true ), implode( ',', $c ) );
+// 3.13.0: με «Μπλοκάρισμα ψεύτικων μηχανών αναζήτησης» (η προεπιλογή) και φρέσκια επίσημη λίστα, ο έλεγχος πριν
+// την cache το απορρίπτει αμέσως (403), όπως ο κανονικός έλεγχος· χωρίς τη ρύθμιση μετράει όπως όλοι. Ρητά και τα
+// δύο: πριν, η δοκιμή περνούσε μόνο όταν μια προηγούμενη δοκιμή είχε αφήσει τη ρύθμιση κλειστή.
+$keep_bfc = PNCP_Options::stored()['block_fake_crawlers'];
+settings( array( 'block_fake_crawlers' => 1 ) );
+PNCP_Precheck::refresh();
+sleep( 3 );
+$c = codes( '/cached-page/', visitor( '198.51.100.32', array( 'User-Agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' ) ), 3 );
+t( 'ψεύτικο Googlebot (άλλη IP), «ψεύτικες μηχανές» ανοιχτό: 403 από την πρώτη σελίδα (3.13.0)', array( 403, 403, 403 ) === $c, implode( ',', $c ) );
+settings( array( 'block_fake_crawlers' => 0 ) );
+PNCP_Precheck::refresh();
+sleep( 3 );
+same_minute();
 $c = codes( '/cached-page/', visitor( '198.51.100.30', array( 'User-Agent' => 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' ) ), 6 );
-t( 'ψεύτικο Googlebot (άλλη IP): μετράει όπως όλοι', in_array( 429, $c, true ), implode( ',', $c ) );
+t( 'ψεύτικο Googlebot (άλλη IP), «ψεύτικες μηχανές» κλειστό: μετράει όπως όλοι', in_array( 429, $c, true ) && ! in_array( 403, $c, true ), implode( ',', $c ) );
+settings( array( 'block_fake_crawlers' => $keep_bfc ) );
+PNCP_Precheck::refresh();
+sleep( 3 );
 $c = codes( '/cached-page/', visitor( '198.51.100.31', array( 'User-Agent' => 'Mozilla/5.0 (Macintosh) Applebot/0.1' ) ), 8 );
 t( 'Applebot (χωρίς επίσημη λίστα): αφήνεται στον κανονικό έλεγχο (DNS)', ! in_array( 429, $c, true ), implode( ',', $c ) );
 t( 'WP Rocket: το Applebot δεν παίρνει σελίδες από το cache όσο ο έλεγχος είναι ενεργός', in_array( 'applebot', (array) apply_filters( 'rocket_cache_reject_ua', array() ), true ) );
@@ -326,7 +342,7 @@ clearstatcache();
 settings( array( 'precheck' => 1 ) );
 PNCP_Precheck::sync(); // wp-config.php is writable again (the read-only case above left the line out).
 $pncp_now = (string) file_get_contents( $config_file );
-file_put_contents( $config_file, str_replace( PNCP_Precheck::block(), str_replace( '); }', '); } // older', PNCP_Precheck::block() ), $pncp_now ) );
+file_put_contents( $config_file, str_replace( PNCP_Precheck::block(), str_replace( "\t);\n", "\t); // older\n", PNCP_Precheck::block() ), $pncp_now ) );
 $pncp_rs = new ReflectionMethod( 'PNCP_Admin', 'render_precheck_status' );
 $pncp_rs->setAccessible( true );
 ob_start();

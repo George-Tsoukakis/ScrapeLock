@@ -423,6 +423,7 @@ update_option(
 		'host'    => implode( ',', PNCP_Server_Ips::own_hosts() ),
 		'time'    => time(),
 		'learned' => array( '203.0.113.77' => time() ), // A learned address: kept when the lookup runs again.
+		'v'       => PNCP_Server_Ips::LEARNED_VERSION, // 3.13.0: checked again already (purge_legacy()).
 	)
 );
 PNCP_Log::clear();
@@ -485,7 +486,7 @@ $echo = static function ( $url ) {
 	$h = is_wp_error( $r ) ? null : json_decode( wp_remote_retrieve_body( $r ), true );
 	return is_array( $h ) ? $h : array( 'error' => is_wp_error( $r ) ? $r->get_error_message() : wp_remote_retrieve_body( $r ) );
 };
-$self = strtolower( PNCP_Server_Ips::HEADER );
+$self = strtolower( PNCP_Server_Ips::SIG_HEADER ); // 3.13.0: the only signature (X-ScrapeLock-Self is no longer sent).
 $h    = $echo( 'http://127.0.0.1:8952/echo' );
 t( 'signature: a request to the site\'s own host carries it', isset( $h[ $self ] ), wp_json_encode( $h ) );
 $h = $echo( 'http://127.0.0.1:8952/redirect-in' );
@@ -573,8 +574,17 @@ delete_option( PNCP_Server_Ips::OPTION );
 wp_clear_scheduled_hook( PNCP_Server_Ips::CHANGED );
 PNCP_Precheck::refresh();
 t( 'pre-cache check: running before the address is learned', PNCP_Precheck::active() );
-$signed = PNCP_Server_Ips::sign( array( 'headers' => array() ), home_url( '/' ) );
-list( $code ) = http( '/', '203.0.113.77', 'WordPress/6.9; ' . home_url( '/' ), null, array(), array( PNCP_Server_Ips::HEADER . ': ' . $signed['headers'][ PNCP_Server_Ips::HEADER ] ) );
+// 3.13.0: the site's own request (wp_remote_get(), signed by sign() with X-ScrapeLock-Sig) arrives "from"
+// 203.0.113.77; its answer (seen()) teaches the address, in this process, the one that sent it.
+$r    = wp_remote_get(
+	home_url( '/' ),
+	array(
+		'timeout'    => 30,
+		'user-agent' => 'WordPress/6.9; ' . home_url( '/' ),
+		'headers'    => array( 'X-Test-IP' => '203.0.113.77' ),
+	)
+);
+$code = (int) wp_remote_retrieve_response_code( $r );
 wp_cache_flush();
 $learned = get_option( PNCP_Server_Ips::OPTION );
 t( 'a signed request from 203.0.113.77 (the server through the CDN) passes and is learned', 200 === $code && isset( $learned['learned']['203.0.113.77'] ), $code . ' ' . wp_json_encode( $learned ) );

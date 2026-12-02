@@ -325,6 +325,8 @@ final class PNCP_Log {
 			'rate_prefetch'   => __( 'Prefetches per minute', 'scrapelock' ),
 			'rate_media'      => __( 'Media files per minute (images, video, fonts, CSS, JS)', 'scrapelock' ), // 3.11.
 			'rate_page56'     => __( 'Pages per minute for the IPv6 network (/56)', 'scrapelock' ),
+			'rate_net'        => __( 'Pages per minute for the network (IPv4 /24, IPv6 /48)', 'scrapelock' ), // 3.13.0.
+			'rate_mismatch'   => __( 'Pages per minute for browser headers that do not match the User-Agent', 'scrapelock' ), // 3.13.0.
 			'rate_datacenter' => __( 'Pages per minute from data centers', 'scrapelock' ),
 			'rate_search'     => __( 'Searches per minute', 'scrapelock' ),
 			'rate_rest'       => __( 'REST / GraphQL requests per minute', 'scrapelock' ),
@@ -363,6 +365,8 @@ final class PNCP_Log {
 			'harden_author'   => __( 'Author archives are locked (Vulnerable points)', 'scrapelock' ),
 			// 3.8: Bunny CDN logs (PNCP_Bunny).
 			'edge_rate'       => __( 'Too fast at Bunny CDN (seen in its logs)', 'scrapelock' ),
+			// 3.13.0: the login lock at Bunny, applied by WordPress too (PNCP_Bunny::origin_login_gate()).
+			'edge_login'      => __( 'wp-login.php is locked at Bunny CDN for this IP', 'scrapelock' ),
 		);
 	}
 

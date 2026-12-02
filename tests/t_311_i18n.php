@@ -95,6 +95,17 @@ unload_textdomain( 'scrapelock' );
 pncp_load_textdomain(); // What WordPress 6.2 to 6.6 rely on (no "Domain Path" loading there).
 t( 'with the site in Greek (and no language pack) the shipped translation is loaded', 'Αποθήκευση αλλαγών' === __( 'Save changes', 'scrapelock' ), __( 'Save changes', 'scrapelock' ) );
 t( 'the hour form is in Greek (Emergency Mode list)', false !== strpos( PNCP_Options::emergency_label( 'ban_minutes', 120 ), 'ώρες' ), PNCP_Options::emergency_label( 'ban_minutes', 120 ) );
+// 3.12.13: no load_plugin_textdomain() (Plugin Check). As on WordPress 6.2 to 6.6 (the version is changed for this
+// process only), pncp_load_textdomain() loads the shipped file at once, also after an unload_textdomain(), which
+// stops just-in-time loading.
+$real_wp_version = $GLOBALS['wp_version'];
+unload_textdomain( 'scrapelock' );
+$GLOBALS['wp_version'] = '6.6.2';
+pncp_load_textdomain();
+$GLOBALS['wp_version'] = $real_wp_version;
+t( 'as on WordPress 6.6: the shipped translation is loaded at once', is_textdomain_loaded( 'scrapelock' ) && 'Αποθήκευση αλλαγών' === __( 'Save changes', 'scrapelock' ), __( 'Save changes', 'scrapelock' ) );
+$pncp_calls = array_filter( token_get_all( (string) file_get_contents( dirname( __DIR__ ) . '/scrapelock.php' ) ), static function ( $tok ) { return is_array( $tok ) && T_STRING === $tok[0] && 'load_plugin_textdomain' === $tok[1]; } );
+t( 'no load_plugin_textdomain() call in the plugin (comments aside)', ! $pncp_calls );
 
 // A language pack in wp-content/languages/plugins/ is still read first.
 wp_mkdir_p( dirname( $pack ) );
@@ -116,6 +127,9 @@ $pack_mo->export_to_file( $pack );
 $child = 'define("WP_USE_THEMES", false); require ' . var_export( $wp_dir . '/wp-load.php', true ) . '; add_filter("locale", function () { return "el"; }); unload_textdomain("scrapelock"); pncp_load_textdomain(); echo __("Save changes", "scrapelock");';
 $got   = (string) shell_exec( escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child ) . ' 2>&1' );
 t( 'a language pack in wp-content/languages/plugins/ wins over the shipped file', 'PACK' === trim( $got ), $got );
+$child = str_replace( 'unload_textdomain("scrapelock"); pncp_load_textdomain();', 'unload_textdomain("scrapelock"); $GLOBALS["wp_version"] = "6.6.2"; pncp_load_textdomain();', $child );
+$got   = (string) shell_exec( escapeshellarg( PHP_BINARY ) . ' -r ' . escapeshellarg( $child ) . ' 2>&1' );
+t( '...also as on WordPress 6.6 (loaded at once)', 'PACK' === trim( $got ), $got );
 wp_delete_file( $pack );
 unload_textdomain( 'scrapelock' );
 

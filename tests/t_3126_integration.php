@@ -17,7 +17,7 @@
  *    found", a dismissed Stealth notice; the export and import carry block_tech_profilers.
  * W. A settings save before init (as pncp_upgrade() on plugins_loaded): the wizard's watcher loads no translation
  *    then (no "_load_textdomain_just_in_time" notice) and still notes the choice on init.
- * S. Security (static): proc_open() only in the CLI class, its entry points stop outside WP-CLI, the commands are
+ * S. Security (static): no process call (3.12.13: WP_CLI::launch() in the CLI class only), its entry points stop outside WP-CLI, the commands are
  *    built with escapeshellarg() or are --test-cmd / --reload-cmd (documented as run through the shell).
  *
  * Only on a test WordPress.
@@ -395,7 +395,17 @@ foreach ( array_merge( glob( PNCP_DIR . 'includes/*.php' ), array( PNCP_DIR . 's
 		}
 	}
 }
-t( 'S the only process call of the plugin: proc_open() in class-pncp-cli-server.php', array( 'class-pncp-cli-server.php' => array( 'proc_open' ) ) === $pncp_runs, wp_json_encode( $pncp_runs ) );
+// 3.12.13: no process call of its own at all (Plugin Check forbids proc_open()): the CLI's run() hands the command
+// to WP-CLI's runner, WP_CLI\Process (what WP_CLI::launch() uses), once, and nothing else in the plugin starts a process.
+$pncp_launch = array();
+foreach ( array_merge( glob( PNCP_DIR . 'includes/*.php' ), array( PNCP_DIR . 'scrapelock.php', PNCP_DIR . 'uninstall.php' ) ) as $pncp_file ) {
+	$pncp_n = substr_count( (string) file_get_contents( $pncp_file ), 'WP_CLI\\Process::create(' );
+	if ( $pncp_n ) {
+		$pncp_launch[ basename( $pncp_file ) ] = $pncp_n;
+	}
+}
+t( 'S the plugin starts no process itself (no proc_open, exec, shell_exec, system, passthru, popen)', array() === $pncp_runs, wp_json_encode( $pncp_runs ) );
+t( 'S ...the only command runner is WP_CLI\\Process::create(), once, in class-pncp-cli-server.php', array( 'class-pncp-cli-server.php' => 1 ) === $pncp_launch, wp_json_encode( $pncp_launch ) );
 $pncp_srv = (string) file_get_contents( PNCP_DIR . 'includes/class-pncp-cli-server.php' );
 t( 'S every command entry point stops outside WP-CLI first (rules, verify_file, cdn, 3.12.7 cache)', 4 === preg_match_all( '/public static function (?:rules|verify_file|cdn|cache)\( \$args, \$assoc_args \) \{\n\t\tself::cli_only\(\);/', $pncp_srv ) );
 preg_match( '/private static function commands\(.*?\n\t\}\n/s', $pncp_srv, $pncp_cmds );

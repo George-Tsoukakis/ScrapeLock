@@ -10,6 +10,9 @@
  *   database, or putting back an older copy of it from a backup, cannot unlock the site or bring back an old
  *   app secret or old recovery codes. While locked the guard also keeps the list of active plugins and the
  *   theme as they were when the site was locked, before any other plugin loads, and keeps ScrapeLock loaded.
+ *   3.12.11: the guard is a fixed file shipped with the plugin (includes/lockdown/guard.php, the same on every
+ *   site); it reads the signed data of the lock from plain JSON files next to it. No file Lockdown writes is PHP
+ *   with data in it, and nothing is base64 or serialize(): see DATA_DIR and migrate_files().
  * - When the site is locked, the protected options are saved (signed) and put back if they change behind
  *   WordPress's back, and the accounts that could administer the site are noted: another account that gains
  *   such rights while locked cannot sign in.
@@ -67,26 +70,61 @@ final class PNCP_Seal {
 	const GUARDED = array( 'active_plugins', 'template', 'stylesheet' );
 
 	/**
-	 * 3.4: the constant the guard file defines with a signed copy of the whole snapshot (single site). Someone
-	 * who can only change the database can delete or change the snapshot there, but not this copy: the changed
-	 * settings are still put back from it, and the snapshot in the database is put back too.
+	 * 3.4 to 3.12.10: the constant the guard file defined with a signed copy of the whole snapshot (single site), as
+	 * base64 of serialize(). Read once more by migrate_files(); since 3.12.11 the copy is snapshot.json in the
+	 * private folder next to the guard (plain JSON). Someone who can only change the database can delete or change
+	 * the snapshot there, but not this copy: the changed settings are still put back from it, and the snapshot in
+	 * the database is put back too.
 	 */
 	const COPY = 'PNCP_LOCKDOWN_SNAP_COPY';
 
 	/**
-	 * 3.4.1: the lock file, written when the guard cannot be (the owner locked with "Lock without the guard
-	 * file"): a signed copy of the lock outside the database, in the first of these folders of wp-content that
-	 * PHP can write to (BEACON_DIRS). It starts with BEACON_HEAD (a web request to it shows nothing), then the
-	 * JSON; it is read as data, never run. Its name is made from the keys, so it cannot be guessed.
+	 * 3.12.11: the data files of Lockdown. Next to the guard, in the folder DATA_DIR of the must-use plugins folder:
+	 * GUARD_DATA (what the guard reads: the signed record, nothing secret; 3.13.0: not the plugins and the theme it
+	 * keeps, which are in GUARD_VALUES in the private folder), and in the private folder (private_name(), made from the keys) SNAP_FILE (the signed copy of the snapshot) and
+	 * FAILS_FILE (the copy of the wrong-code counters). Without the guard, LOCK_FILE and FAILS_FILE in the private
+	 * folder of the first of BEACON_DIRS that PHP can write to. All plain JSON (see pack()), never run: no file
+	 * Lockdown writes is PHP, except the guard, which is the same shipped file on every site.
+	 */
+	const DATA_DIR   = 'scrapelock-lockdown-data';
+	const GUARD_DATA = 'guard.json';
+	const SNAP_FILE  = 'snapshot.json';
+	const LOCK_FILE  = 'lock.json';
+	const FAILS_FILE = 'fails.json';
+
+	/**
+	 * 3.13.0: the plugins and the theme the guard keeps while locked (multisite: of every site and of the network),
+	 * signed like guard.json, in the guard's private folder (guard_private_dir_for_guard()). guard.json, whose name is
+	 * fixed and which a server that ignores .htaccess (Nginx) shows to anyone, holds only the signed record and
+	 * ScrapeLock's own file: the list of active plugins tells an attacker which vulnerabilities to try.
+	 */
+	const GUARD_VALUES = 'guard-values.json';
+
+	/**
+	 * 3.12.11: the first key of each data file: what it is.
+	 */
+	const ABOUT_GUARD = 'ScrapeLock Lockdown: the signed state of the lock (nothing else), read by wp-content/mu-plugins/scrapelock-lockdown-guard.php. Written and removed by ScrapeLock, never run. To unlock from the server, set SCRAPELOCK_UNLOCK to true in wp-config.php.';
+	const ABOUT_SNAP  = 'ScrapeLock Lockdown: the signed copy of the protected settings, kept while the site is locked. Written and removed by ScrapeLock, never run.';
+	const ABOUT_VALUES = 'ScrapeLock Lockdown: the active plugins and the theme kept while the site is locked, read by wp-content/mu-plugins/scrapelock-lockdown-guard.php. Written and removed by ScrapeLock, never run.';
+	const ABOUT_LOCK  = 'ScrapeLock Lockdown: the signed lock file, written when the guard file could not be. Written and removed by ScrapeLock, never run.';
+
+	/**
+	 * 3.4.1: the lock file, written when the guard cannot be written (the owner locked with "Lock without the guard
+	 * file"): a signed copy of the lock outside the database, in the first of these folders of wp-content that PHP
+	 * can write to (BEACON_DIRS). 3.12.11: lock.json in the folder's private folder. 3.4.1 to 3.12.10 wrote
+	 * lock-<hex>.php there, starting with BEACON_HEAD, then the JSON: read once more and replaced
+	 * (migrate_files()).
 	 */
 	const BEACON_DIRS = array( 'uploads/scrapelock-lockdown', 'scrapelock-lockdown' );
 	const BEACON_HEAD = "<?php exit; ?>\n";
 
 	/**
-	 * The index.php and .htaccess of the lock file's folder (no listing, and no access on Apache).
+	 * The .htaccess of Lockdown's data folders (no access on Apache) and, 3.12.11, their index.html (no folder
+	 * listing). BEACON_INDEX: the index.php of 3.4.1 to 3.12.10, removed once an index.html is there.
 	 */
 	const BEACON_INDEX    = "<?php\n// Silence is golden.\n";
 	const BEACON_HTACCESS = "# ScrapeLock Lockdown\n<IfModule mod_authz_core.c>\n\tRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n\tOrder allow,deny\n\tDeny from all\n</IfModule>\n";
+	const DIR_INDEX       = "<!-- Silence is golden. -->\n";
 
 	/**
 	 * The lock file keeps the signed copy of the snapshot (as the guard does) only up to this size.
@@ -208,6 +246,8 @@ final class PNCP_Seal {
 		// 3.4: a password WordPress itself changes is noted in the snapshot (see password_changed()).
 		add_action( 'wp_set_password', array( __CLASS__, 'on_set_password' ), 10, 3 );
 		add_action( 'profile_update', array( __CLASS__, 'on_profile_update' ), 10, 2 );
+		// 3.12.11: the files of the lock written by 3.12.10 are moved into the new ones on the first page of wp-admin.
+		add_action( 'admin_init', array( __CLASS__, 'maybe_migrate' ), 1 );
 	}
 
 	/**
@@ -553,9 +593,402 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * The guard's signed record, as the guard file defined it on this request: [locked, until, gen, snap], or
-	 * null when there is no guard (or it does not match the keys in wp-config.php). A guard written before 3.4
-	 * has no generations ("gen" and "snap" are missing then).
+	 * 3.12.11: the guard as ScrapeLock ships it. It is copied to the must-use plugins folder as it is, so it is the
+	 * same file on every site (a host can allow it by its hash); what belongs to this site and lock is in guard.json
+	 * (guard_data()).
+	 *
+	 * @return string
+	 */
+	public static function guard_template() {
+		return PNCP_DIR . 'includes/lockdown/guard.php';
+	}
+
+	/**
+	 * The guard's code: since 3.12.11 the shipped file (guard_template()), whatever the site and the lock ('' when
+	 * it cannot be read).
+	 *
+	 * @return string
+	 */
+	public static function code() {
+		static $code = null;
+		if ( null === $code ) {
+			$file = self::guard_template();
+			$code = is_readable( $file ) ? (string) file_get_contents( $file ) : ''; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		}
+		return $code;
+	}
+
+	/**
+	 * 3.12.11: the guard's data folder, next to it: wp-content/mu-plugins/scrapelock-lockdown-data (WordPress only
+	 * loads the PHP files directly in the must-use plugins folder, nothing in its sub-folders). It holds guard.json
+	 * (nothing secret in it), an index.html, an .htaccess that denies access, and the private folder
+	 * (guard_private_dir()).
+	 *
+	 * @return string
+	 */
+	public static function data_dir() {
+		return PNCP_Paths::mu_plugins() . '/' . self::DATA_DIR;
+	}
+
+	/**
+	 * 3.12.11: the file the guard reads its state from.
+	 *
+	 * @return string
+	 */
+	public static function guard_data_path() {
+		return self::data_dir() . '/' . self::GUARD_DATA;
+	}
+
+	/**
+	 * 3.12.11: the name of the private folder ("data-" and 20 hex digits), made from the keys, so it cannot be
+	 * guessed: on a server that ignores .htaccess (Nginx) nobody finds the files in it, as with the data folder of
+	 * the pre-cache check. It holds what must not be shown to anyone: the copy of the protected settings, the
+	 * address alerts go to and the counters of wrong codes.
+	 *
+	 * @return string
+	 */
+	public static function private_name() {
+		return 'data-' . substr( hash_hmac( 'sha256', 'pncp_lockdown_private_dir', self::key() ), 0, 20 );
+	}
+
+	/**
+	 * 3.12.11: the private folder next to the guard (see private_name()).
+	 *
+	 * @return string
+	 */
+	public static function guard_private_dir() {
+		return self::data_dir() . '/' . self::private_name();
+	}
+
+	/**
+	 * 3.12.11: the signed copy of the snapshot of the protected settings next to the guard (single site).
+	 *
+	 * @return string
+	 */
+	public static function snapshot_copy_path() {
+		return self::guard_private_dir() . '/' . self::SNAP_FILE;
+	}
+
+	/**
+	 * 3.13.0: the private folder the guard itself can find before WordPress has loaded: named like private_name(),
+	 * but from the keys in wp-config.php only (guard_key_material(); WordPress's wp_salt() is not loaded yet when the
+	 * guard runs). With the keys in wp-config.php it is the same folder as guard_private_dir().
+	 *
+	 * @return string
+	 */
+	public static function guard_values_dir() {
+		$key = hash( 'sha256', self::guard_key_material() . '|pncp_lockdown_sig', true );
+		return self::data_dir() . '/data-' . substr( hash_hmac( 'sha256', 'pncp_lockdown_private_dir', $key ), 0, 20 );
+	}
+
+	/**
+	 * 3.13.0: the file with the plugins and the theme the guard keeps (GUARD_VALUES).
+	 *
+	 * @return string
+	 */
+	public static function guard_values_path() {
+		return self::guard_values_dir() . '/' . self::GUARD_VALUES;
+	}
+
+	/**
+	 * 3.12.11: what the key of guard.json is made from, exactly as the guard makes it (includes/lockdown/guard.php):
+	 * SCRAPELOCK_KEY, or else AUTH_KEY and AUTH_SALT. Only from wp-config.php: the guard runs before WordPress has
+	 * loaded wp_salt(), which can also read keys from the database.
+	 *
+	 * @return string
+	 */
+	public static function guard_key_material() {
+		if ( defined( 'SCRAPELOCK_KEY' ) && is_string( SCRAPELOCK_KEY ) && strlen( SCRAPELOCK_KEY ) >= 32 ) {
+			return 'scrapelock|' . SCRAPELOCK_KEY;
+		}
+		if ( defined( 'AUTH_KEY' ) && defined( 'AUTH_SALT' ) ) {
+			return (string) AUTH_KEY . (string) AUTH_SALT;
+		}
+		return '';
+	}
+
+	/**
+	 * 3.12.11: the signature of guard.json's "data" (HMAC-SHA256, keys sorted at every level, as the guard checks it).
+	 *
+	 * @param array<string, mixed> $data Data, as written to the file (pack()).
+	 * @return string
+	 */
+	public static function guard_sign( $data ) {
+		$key = hash( 'sha256', self::guard_key_material() . '|pncp_lockdown_guard', true );
+		return hash_hmac( 'sha256', (string) json_encode( self::canonical( $data ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ), $key ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- The exact encoding the guard uses (it runs before WordPress).
+	}
+
+	/**
+	 * 3.12.11: a value as plain JSON keeps it exactly (types included: the fingerprints compare serialized values,
+	 * and the signatures must match after reading it back). Text, numbers, true/false, null and arrays are JSON as
+	 * they are. Only what JSON cannot hold becomes a small marked object: text that is not valid UTF-8 as its
+	 * bytes in hex ({"~pncp": "hex", "v": "..."}), INF / NAN, an object (its properties), an array with keys that
+	 * are not valid UTF-8 (as pairs), and an array that itself has a "~pncp" key.
+	 *
+	 * @param mixed $value Value.
+	 * @return mixed
+	 */
+	public static function pack( $value ) {
+		if ( is_string( $value ) ) {
+			return preg_match( '//u', $value ) ? $value : array(
+				'~pncp' => 'hex',
+				'v'     => bin2hex( $value ),
+			);
+		}
+		if ( is_float( $value ) && ! is_finite( $value ) ) {
+			return array(
+				'~pncp' => 'float',
+				'v'     => is_nan( $value ) ? 'NAN' : ( $value > 0 ? 'INF' : '-INF' ),
+			);
+		}
+		if ( is_object( $value ) ) {
+			return array(
+				'~pncp' => 'object',
+				'v'     => self::pack( get_object_vars( $value ) ),
+			);
+		}
+		if ( ! is_array( $value ) ) {
+			return is_scalar( $value ) ? $value : null;
+		}
+		$pairs = false;
+		foreach ( array_keys( $value ) as $key ) {
+			if ( is_string( $key ) && ! preg_match( '//u', $key ) ) {
+				$pairs = true;
+				break;
+			}
+		}
+		$out = array();
+		foreach ( $value as $key => $item ) {
+			if ( $pairs ) {
+				$out[] = array( self::pack( $key ), self::pack( $item ) );
+			} else {
+				$out[ $key ] = self::pack( $item );
+			}
+		}
+		if ( $pairs ) {
+			return array(
+				'~pncp' => 'pairs',
+				'v'     => $out,
+			);
+		}
+		return array_key_exists( '~pncp', $value ) ? array(
+			'~pncp' => 'array',
+			'v'     => $out,
+		) : $out;
+	}
+
+	/**
+	 * 3.12.11: the value pack() was given, back from JSON.
+	 *
+	 * @param mixed $value Value read from JSON.
+	 * @return mixed
+	 */
+	public static function unpack( $value ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+		if ( isset( $value['~pncp'] ) && is_string( $value['~pncp'] ) && array_key_exists( 'v', $value ) && 2 === count( $value ) ) {
+			$inner = $value['v'];
+			switch ( $value['~pncp'] ) {
+				case 'hex':
+					return is_string( $inner ) && preg_match( '/^(?:[0-9a-f]{2})*$/', $inner ) ? (string) hex2bin( $inner ) : null;
+				case 'float':
+					return 'NAN' === $inner ? NAN : ( '-INF' === $inner ? -INF : INF );
+				case 'object':
+					return (object) ( is_array( $inner ) ? self::unpack( $inner ) : array() );
+				case 'pairs':
+					$out = array();
+					foreach ( is_array( $inner ) ? $inner : array() as $pair ) {
+						if ( is_array( $pair ) && array_key_exists( 0, $pair ) && array_key_exists( 1, $pair ) ) {
+							$key = self::unpack( $pair[0] );
+							if ( is_int( $key ) || is_string( $key ) ) {
+								$out[ $key ] = self::unpack( $pair[1] );
+							}
+						}
+					}
+					return $out;
+				case 'array':
+					$value = is_array( $inner ) ? $inner : array();
+					break;
+				default:
+					return null;
+			}
+		}
+		foreach ( $value as $key => $item ) {
+			$value[ $key ] = self::unpack( $item );
+		}
+		return $value;
+	}
+
+	/**
+	 * 3.12.11: the text of a data file of Lockdown: readable JSON (one key per line), "<" and ">" and "&" escaped.
+	 *
+	 * @param array<string, mixed> $data Data (already packed).
+	 * @return string '' when it cannot be encoded.
+	 */
+	public static function json_text( $data ) {
+		$text = json_encode( $data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_HEX_TAG | JSON_HEX_AMP ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Exact flags (packed data is always valid UTF-8).
+		return is_string( $text ) ? $text . "\n" : '';
+	}
+
+	/**
+	 * 3.12.11: what guard.json holds for a lock: the signed record (as the guard file defined it before) and
+	 * ScrapeLock's main file. 3.13.0: nothing else. The plugins and the theme the guard keeps are in the private
+	 * folder (guard_values_data()): the guard's folder may be reachable from the web on a server that ignores
+	 * .htaccess, and guard.json has a fixed name.
+	 *
+	 * @param bool $locked Locked.
+	 * @param int  $until  Unlocked for a while until (0 = not).
+	 * @param int  $gen    Generation of the state.
+	 * @param int  $snap   Generation of the snapshot.
+	 * @return array<string, mixed>
+	 */
+	private static function guard_data( $locked, $until, $gen, $snap ) {
+		$record = self::record( $locked, $until, $gen, $snap );
+		return array(
+			'beacon'    => array_merge( $record, array( 'sig' => self::sign( $record ) ) ),
+			'own'       => plugin_basename( PNCP_FILE ),
+			'multisite' => is_multisite(),
+		);
+	}
+
+	/**
+	 * 3.13.0: what guard-values.json holds for a lock: the generations of the record in guard.json (the guard only
+	 * follows the file of the same lock), and while locked the active plugins and the theme as they were when the
+	 * site was locked (multisite: per site and for the whole network, see guard_payload()).
+	 *
+	 * @param bool $locked Locked.
+	 * @param int  $gen    Generation of the state.
+	 * @param int  $snap   Generation of the snapshot.
+	 * @return array<string, mixed>
+	 */
+	private static function guard_values_data( $locked, $gen, $snap ) {
+		$data = array(
+			'kind'      => 'values',
+			'gen'       => (int) $gen,
+			'snap'      => (int) $snap,
+			'multisite' => is_multisite(),
+		);
+		if ( is_multisite() ) {
+			$payload             = $locked ? self::guard_payload( (int) $snap ) : array(
+				'network'     => array(),
+				'sites'       => array(),
+				'network_own' => false,
+			);
+			$data['network']     = self::pack( $payload['network'] );
+			$data['sites']       = self::pack( $payload['sites'] );
+			$data['network_own'] = (bool) $payload['network_own'];
+		} else {
+			$data['values'] = self::pack( $locked ? self::guarded_values( (int) $snap ) : array() );
+		}
+		return $data;
+	}
+
+	/**
+	 * 3.13.0: guard-values.json for some data, signed as guard.json is (guard_sign()).
+	 *
+	 * @param array<string, mixed> $data Data (guard_values_data()).
+	 * @return string
+	 */
+	private static function guard_values_text( $data ) {
+		return self::json_text(
+			array(
+				'about' => self::ABOUT_VALUES,
+				'data'  => $data,
+				'sig'   => self::guard_sign( $data ),
+			)
+		);
+	}
+
+	/**
+	 * 3.13.0: the version of the guard that ran on this request (0: none). The guard on disk may be an older copy
+	 * than includes/lockdown/guard.php until it is written again.
+	 *
+	 * @return int
+	 */
+	private static function guard_version_ran() {
+		return defined( 'PNCP_LOCKDOWN_GUARD' ) ? (int) constant( 'PNCP_LOCKDOWN_GUARD' ) : 0;
+	}
+
+	/**
+	 * 3.13.0: guard.json still holds the plugins and the theme (written by 3.12.11 to 3.12.13), or the guard of
+	 * 3.12.13 or older ran on this request: guard.json and the guard are written again, the lists in the private
+	 * folder. Only for a genuine record of a lock (nothing else is written while the site is not locked).
+	 *
+	 * @return bool Whether they were written again.
+	 */
+	public static function migrate_guard_values() {
+		if ( '' !== self::legacy_guard_code() ) {
+			return false; // The guard of 3.12.10: migrate_files() moves it.
+		}
+		$data = self::read_guard_data();
+		if ( null === $data || ! isset( $data['beacon'] ) || ! is_array( $data['beacon'] ) ) {
+			return false;
+		}
+		$inline = array_intersect( array( 'values', 'sites', 'network', 'network_own' ), array_keys( $data ) );
+		$ran    = self::guard_version_ran();
+		$old    = $ran > 0 && $ran < 3 && self::ours( self::path() );
+		if ( ! $inline && ! $old ) {
+			return false;
+		}
+		$record = self::guard_record( (string) json_encode( $data['beacon'] ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- As the guard encodes it.
+		if ( null === $record || ! $record['locked'] || ! isset( $record['gen'], $record['snap'] ) ) {
+			return false;
+		}
+		return self::write_guard( true, (int) $record['until'], (int) $record['gen'], (int) $record['snap'] );
+	}
+
+	/**
+	 * 3.12.11: guard.json for some data: what it is, the data and its signature (guard_sign()).
+	 *
+	 * @param array<string, mixed> $data Data (guard_data()).
+	 * @return string
+	 */
+	private static function guard_file_text( $data ) {
+		return self::json_text(
+			array(
+				'about' => self::ABOUT_GUARD,
+				'data'  => $data,
+				'sig'   => self::guard_sign( $data ),
+			)
+		);
+	}
+
+	/**
+	 * 3.12.11: guard.json's data as it is on disk now, if it matches its signature (otherwise null).
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	public static function read_guard_data() {
+		$json = self::read_json( self::guard_data_path(), 4 * self::BEACON_MAX_COPY );
+		if ( null === $json || ! isset( $json['data'], $json['sig'] ) || ! is_array( $json['data'] ) || ! is_string( $json['sig'] ) ) {
+			return null;
+		}
+		return hash_equals( self::guard_sign( $json['data'] ), $json['sig'] ) ? $json['data'] : null;
+	}
+
+	/**
+	 * 3.12.11: a JSON file as an array (null: missing, unreadable, too large or not a JSON object).
+	 *
+	 * @param string $path File.
+	 * @param int    $max  Bytes read at most.
+	 * @return array<mixed>|null
+	 */
+	private static function read_json( $path, $max ) {
+		clearstatcache( true, $path );
+		if ( ! is_file( $path ) ) {
+			return null;
+		}
+		$text = @file_get_contents( $path, false, null, 0, $max ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file; unreadable = none.
+		$data = is_string( $text ) ? json_decode( $text, true ) : null;
+		return is_array( $data ) ? $data : null;
+	}
+
+	/**
+	 * The guard's signed record, as the guard defined it on this request: [locked, until, gen, snap], or null when
+	 * there is no guard (or it does not match the keys in wp-config.php). A guard written before 3.4 has no
+	 * generations ("gen" and "snap" are missing then). 3.12.11: the guard reads it from guard.json and defines
+	 * PNCP_LOCKDOWN_BEACON with it, as the guard of 3.12.10 and older did from its own code.
 	 *
 	 * @return array{locked:bool, until:int, gen?:int, snap?:int}|null
 	 */
@@ -568,16 +1001,11 @@ final class PNCP_Seal {
 			$file = self::beacon_file();
 			return null === $file ? null : $file['record'];
 		}
-		$data = json_decode( (string) PNCP_LOCKDOWN_BEACON, true );
-		if ( ! is_array( $data ) || ! isset( $data['locked'], $data['until'], $data['sig'] ) ) {
-			return null;
-		}
-		$record = self::record( $data['locked'], $data['until'], isset( $data['gen'] ) ? $data['gen'] : null, isset( $data['snap'] ) ? $data['snap'] : null );
-		return self::valid( $record, $data['sig'] ) ? $record : null;
+		return self::guard_record( (string) PNCP_LOCKDOWN_BEACON );
 	}
 
 	/**
-	 * Reads the guard file again, when the record defined at the start of this request no longer matches the
+	 * Reads the guard again, when the record defined at the start of this request no longer matches the
 	 * database: another request may have written the guard and the state in between (they are written a moment
 	 * apart). Only a record that matches its signature counts; a guard that is gone now counts as "not locked",
 	 * since only ScrapeLock removes it.
@@ -605,26 +1033,24 @@ final class PNCP_Seal {
 			return false;
 		}
 		self::$current = $record;
+		self::$copy    = null; // The copy next to it may be newer too.
 		return true;
 	}
 
 	/**
-	 * The signed text the guard file on disk defines as PNCP_LOCKDOWN_BEACON now, or null.
+	 * The signed text of the guard's record on disk now (what the guard defines as PNCP_LOCKDOWN_BEACON), or null.
+	 * 3.12.11: from guard.json; from the guard file itself while it is still one of 3.12.10 or older (until
+	 * migrate_files() has run).
 	 *
 	 * @return string|null
 	 */
 	private static function guard_json() {
-		$code = (string) file_get_contents( self::path() ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-		if ( ! preg_match( "/define\\( 'PNCP_LOCKDOWN_BEACON', '((?:[^'\\\\]|\\\\.)*)' \\);/", $code, $match ) ) {
-			return null;
+		$legacy = self::legacy_guard_code();
+		if ( '' !== $legacy ) {
+			return self::legacy_guard_json( $legacy );
 		}
-		return strtr(
-			$match[1],
-			array(
-				'\\\\' => '\\',
-				"\\'"  => "'",
-			)
-		); // How var_export() wrote the text.
+		$data = self::read_guard_data();
+		return null === $data || ! isset( $data['beacon'] ) || ! is_array( $data['beacon'] ) ? null : (string) json_encode( $data['beacon'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- As the guard encodes it.
 	}
 
 	/**
@@ -663,19 +1089,15 @@ final class PNCP_Seal {
 			$record = null === $json ? null : self::guard_record( $json );
 			if ( null !== $record && $record['locked'] && isset( $record['gen'] ) && $record['gen'] < (int) $freed ) {
 				PNCP_Lockdown::fails_remove(); // The copy of the counters goes with the guard.
-				wp_delete_file( $path );
-				if ( function_exists( 'opcache_invalidate' ) ) {
-					opcache_invalidate( $path, true );
-				}
+				self::delete_guard_file();
+				self::remove_guard_data();
 				clearstatcache( true, $path );
 				if ( ! file_exists( $path ) ) {
 					$removed[] = $path;
 				}
 			}
 		}
-		foreach ( self::beacon_dirs() as $dir ) {
-			clearstatcache( true, $dir . '/' . self::beacon_name() );
-		}
+		clearstatcache();
 		$file = self::read_beacon_file();
 		if ( false !== $file && $file['record']['locked'] && isset( $file['record']['gen'] ) && $file['record']['gen'] < (int) $freed ) {
 			self::remove_beacon();
@@ -718,159 +1140,12 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * The guard's code: the signed record and, while locked, the active plugins and the theme kept as they were
-	 * when the site was locked (from the signed snapshot), with ScrapeLock always in the list of active plugins.
-	 *
-	 * The guard is a must-use plugin: it runs before WordPress reads the list of active plugins, so a plugin
-	 * added to that list in the database is never loaded, not even once. The values are written into the file
-	 * itself, so the guard needs neither the database nor the keys (which WordPress has not loaded yet at that
-	 * point) to trust them. Without a genuine snapshot only ScrapeLock is kept in the list, as before. On
-	 * multisite the guard file is shared by all sites: it holds the values per site, see network_guard_code().
-	 * Nothing is enforced while unlocked for a while, or with SCRAPELOCK_UNLOCK in wp-config.php, or when
-	 * ScrapeLock's own files are gone.
-	 *
-	 * @param bool     $locked Locked.
-	 * @param int      $until  Unlocked for a while until (0 = not).
-	 * @param int|null $gen    Generation of the state (null: the one stored now).
-	 * @param int|null $snap   Generation of the snapshot (null: the one stored now).
-	 * @return string
-	 */
-	public static function code( $locked, $until, $gen = null, $snap = null ) {
-		if ( null === $gen || null === $snap ) {
-			$state = PNCP_Lockdown::state();
-			$gen   = null === $gen ? (int) $state['gen'] : $gen;
-			$snap  = null === $snap ? (int) $state['snap'] : $snap;
-		}
-		$record = self::record( $locked, $until, $gen, $snap );
-		$json   = (string) wp_json_encode( array_merge( $record, array( 'sig' => self::sign( $record ) ) ) );
-		$base   = plugin_basename( PNCP_FILE );
-		$values = $locked ? self::guarded_values( (int) $snap ) : array();
-		$copy   = $locked && ! is_multisite() ? self::snapshot_source( (int) $snap ) : null;
-		$export = array( __CLASS__, 'php_value' );
-		$code   = "<?php\n"
-			. "/**\n"
-			. ' * Plugin Name: ' . self::MARKER . "\n"
-			. " * Description: Created by ScrapeLock while the site is locked with Lockdown. It keeps a signed copy of the lock outside the database, keeps the active plugins and the theme as they were when the site was locked and keeps ScrapeLock active. It is removed when the lock is turned off or ScrapeLock is deactivated.\n"
-			. " *\n"
-			. " * @package ScrapeLock\n"
-			. " */\n\n"
-			. "defined( 'ABSPATH' ) || exit;\n\n"
-			. "defined( 'PNCP_LOCKDOWN_BEACON' ) || define( 'PNCP_LOCKDOWN_BEACON', " . $export( $json ) . " );\n";
-		if ( ! $locked ) {
-			return $code;
-		}
-		if ( is_multisite() ) {
-			return $code . self::network_guard_code( $until, $base, (int) $snap );
-		}
-		if ( null !== $copy ) {
-			// 3.4: the whole signed snapshot (see COPY), serialized so that its values keep their exact types (the
-			// fingerprints compare serialized values), and encoded so that it is one plain line of text.
-			$code .= "defined( '" . self::COPY . "' ) || define( '" . self::COPY . "', " . $export( base64_encode( serialize( $copy ) ) ) . " );\n"; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Our own signed data, read back with allowed_classes off.
-		}
-		return $code
-			. 'if ( time() >= ' . (int) $until . " && ! ( defined( 'SCRAPELOCK_UNLOCK' ) && true === SCRAPELOCK_UNLOCK ) && ! is_multisite() && is_readable( " . $export( PNCP_FILE ) . " ) ) {\n"
-			. "\t// The values as they were when the site was locked. ScrapeLock reads the stored values (to put them back)\n"
-			. "\t// with 'pass' set, and changes 'values' when it writes the guard again on the same request.\n"
-			. "\t\$GLOBALS['pncp_lockdown_guard'] = array(\n"
-			. "\t\t'own'    => " . $export( $base ) . ",\n"
-			. "\t\t'values' => " . $export( $values ) . ",\n"
-			. "\t\t'pass'   => false,\n"
-			. "\t);\n"
-			. "\t( static function () {\n"
-			. "\t\t\$filter = static function ( \$value, \$option ) {\n"
-			. "\t\t\t\$guard = isset( \$GLOBALS['pncp_lockdown_guard'] ) && is_array( \$GLOBALS['pncp_lockdown_guard'] ) ? \$GLOBALS['pncp_lockdown_guard'] : array();\n"
-			. "\t\t\tif ( ! empty( \$guard['pass'] ) || ! isset( \$guard['own'] ) ) {\n"
-			. "\t\t\t\treturn \$value;\n"
-			. "\t\t\t}\n"
-			. "\t\t\tif ( isset( \$guard['values'] ) && is_array( \$guard['values'] ) && array_key_exists( \$option, \$guard['values'] ) ) {\n"
-			. "\t\t\t\t\$value = \$guard['values'][ \$option ];\n"
-			. "\t\t\t}\n"
-			. "\t\t\tif ( 'active_plugins' === \$option ) {\n"
-			. "\t\t\t\t\$value = is_array( \$value ) ? array_values( \$value ) : array();\n"
-			. "\t\t\t\tif ( ! in_array( \$guard['own'], \$value, true ) ) {\n"
-			. "\t\t\t\t\t\$value[] = \$guard['own'];\n"
-			. "\t\t\t\t}\n"
-			. "\t\t\t}\n"
-			. "\t\t\treturn \$value;\n"
-			. "\t\t};\n"
-			. "\t\tforeach ( " . $export( self::GUARDED ) . " as \$option ) {\n"
-			. "\t\t\tadd_filter( 'option_' . \$option, \$filter, 1, 2 );\n"
-			. "\t\t\tadd_filter( 'default_option_' . \$option, \$filter, 1, 2 );\n"
-			. "\t\t}\n"
-			. "\t} )();\n"
-			. "}\n";
-	}
-
-	/**
-	 * The guard's code on multisite, where one guard file serves every site of the network: the plugins active
-	 * on the whole network as they were when the network was locked (with ScrapeLock kept among them if it was
-	 * active for the whole network), and the active plugins and the theme of each site, by site ID, for the
-	 * sites the snapshot of the network lists them for (see guard_payload()). A site that is not listed (added
-	 * after the lock, or beyond the number of sites the guard holds) keeps its stored values.
-	 *
-	 * @param int    $until Unlocked for a while until (0 = not).
-	 * @param string $base  ScrapeLock's plugin file (folder/file.php).
-	 * @param int    $snap  The generation of the snapshot the state names.
-	 * @return string
-	 */
-	private static function network_guard_code( $until, $base, $snap ) {
-		$payload = self::guard_payload( $snap );
-		$export  = array( __CLASS__, 'php_value' );
-		return 'if ( time() >= ' . (int) $until . " && ! ( defined( 'SCRAPELOCK_UNLOCK' ) && true === SCRAPELOCK_UNLOCK ) && is_readable( " . $export( PNCP_FILE ) . " ) ) {\n"
-			. "\t// Multisite: the values as they were when the network was locked, per site ID ('sites') and for the whole\n"
-			. "\t// network ('network'). ScrapeLock reads the stored values (to put them back) with 'pass' set.\n"
-			. "\t\$GLOBALS['pncp_lockdown_guard'] = array(\n"
-			. "\t\t'own'         => " . $export( $base ) . ",\n"
-			. "\t\t'values'      => array(),\n"
-			. "\t\t'sites'       => " . $export( $payload['sites'] ) . ",\n"
-			. "\t\t'network'     => " . $export( $payload['network'] ) . ",\n"
-			. "\t\t'network_own' => " . $export( $payload['network_own'] ) . ",\n"
-			. "\t\t'pass'        => false,\n"
-			. "\t);\n"
-			. "\t( static function () {\n"
-			. "\t\t\$read   = static function () {\n"
-			. "\t\t\treturn isset( \$GLOBALS['pncp_lockdown_guard'] ) && is_array( \$GLOBALS['pncp_lockdown_guard'] ) ? \$GLOBALS['pncp_lockdown_guard'] : array();\n"
-			. "\t\t};\n"
-			. "\t\t\$filter = static function ( \$value, \$option ) use ( \$read ) {\n"
-			. "\t\t\t\$guard = \$read();\n"
-			. "\t\t\t\$id    = get_current_blog_id();\n"
-			. "\t\t\tif ( empty( \$guard['pass'] ) && isset( \$guard['sites'][ \$id ] ) && is_array( \$guard['sites'][ \$id ] ) && array_key_exists( \$option, \$guard['sites'][ \$id ] ) ) {\n"
-			. "\t\t\t\t\$value = \$guard['sites'][ \$id ][ \$option ];\n"
-			. "\t\t\t}\n"
-			. "\t\t\treturn \$value;\n"
-			. "\t\t};\n"
-			. "\t\t\$network = static function ( \$value, \$option ) use ( \$read ) {\n"
-			. "\t\t\t\$guard = \$read();\n"
-			. "\t\t\tif ( ! empty( \$guard['pass'] ) || ! isset( \$guard['own'] ) ) {\n"
-			. "\t\t\t\treturn \$value;\n"
-			. "\t\t\t}\n"
-			. "\t\t\tif ( isset( \$guard['network'] ) && is_array( \$guard['network'] ) && array_key_exists( \$option, \$guard['network'] ) ) {\n"
-			. "\t\t\t\t\$value = \$guard['network'][ \$option ];\n"
-			. "\t\t\t}\n"
-			. "\t\t\tif ( ! empty( \$guard['network_own'] ) ) {\n"
-			. "\t\t\t\t\$value = is_array( \$value ) ? \$value : array();\n"
-			. "\t\t\t\tif ( ! isset( \$value[ \$guard['own'] ] ) ) {\n"
-			. "\t\t\t\t\t\$value[ \$guard['own'] ] = 1;\n"
-			. "\t\t\t\t}\n"
-			. "\t\t\t}\n"
-			. "\t\t\treturn \$value;\n"
-			. "\t\t};\n"
-			. "\t\tforeach ( " . $export( self::GUARDED ) . " as \$option ) {\n"
-			. "\t\t\tadd_filter( 'option_' . \$option, \$filter, 1, 2 );\n"
-			. "\t\t\tadd_filter( 'default_option_' . \$option, \$filter, 1, 2 );\n"
-			. "\t\t}\n"
-			. "\t\tadd_filter( 'site_option_active_sitewide_plugins', \$network, 1, 2 );\n"
-			. "\t\tadd_filter( 'default_site_option_active_sitewide_plugins', \$network, 1, 2 );\n"
-			. "\t} )();\n"
-			. "}\n";
-	}
-
-	/**
-	 * What the guard keeps on multisite (see network_guard_code()), from the genuine snapshot of the network for
-	 * this lock: 'network' (the plugins active on the whole network), 'sites' (site ID => active plugins and
-	 * theme) and 'network_own' (keep ScrapeLock active on the whole network). Without a genuine snapshot of the
-	 * network (missing, changed, from an older lock, or a network locked before 3.4) only ScrapeLock is kept, in
-	 * the plugins of the whole network if it is active there now.
+	 * What the guard keeps on multisite (see the guard's code), from the genuine snapshot of the network for this
+	 * lock: 'network' (the plugins active on the whole network), 'sites' (site ID => active plugins and theme) and
+	 * 'network_own' (keep ScrapeLock active on the whole network). A site that is not listed (added after the
+	 * lock, or beyond the number of sites the guard holds) keeps its stored values. Without a genuine snapshot of
+	 * the network (missing, changed, from an older lock, or a network locked before 3.4) only ScrapeLock is kept,
+	 * in the plugins of the whole network if it is active there now.
 	 *
 	 * @param int $snap The generation of the snapshot the state names.
 	 * @return array{network:array<string, mixed>, sites:array<int, array<string, mixed>>, network_own:bool}
@@ -955,8 +1230,8 @@ final class PNCP_Seal {
 
 	/**
 	 * The values the guard keeps (active plugins, theme), from the genuine snapshot of this lock. Empty without
-	 * one (missing, changed, or from an older lock), and on multisite, where the guard file is shared by every
-	 * site of the network and keeps the values per site instead (guard_payload()).
+	 * one (missing, changed, or from an older lock), and on multisite, where the guard keeps the values per site
+	 * instead (guard_payload()).
 	 *
 	 * @param int $snap The generation of the snapshot the state names.
 	 * @return array<string, mixed>
@@ -970,9 +1245,9 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * Single site: the signed snapshot of this lock (with its signature) that the guard file keeps a copy of:
-	 * the one in the database, or else the copy the guard holds now (the one in the database was deleted,
-	 * changed or set back to an older one). Null without either for this generation.
+	 * Single site: the signed snapshot of this lock (with its signature) that the guard keeps a copy of: the one in
+	 * the database, or else the copy kept next to the guard now (the one in the database was deleted, changed or
+	 * set back to an older one). Null without either for this generation.
 	 *
 	 * @param int $snap The generation of the snapshot the state names.
 	 * @return array<string, mixed>|null
@@ -992,24 +1267,26 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * The signed copy of the snapshot the guard file holds (see COPY), without its signature, if it matches it.
+	 * The signed copy of the snapshot kept outside the database, without its signature, if it matches it. 3.12.11:
+	 * next to the guard, snapshot.json in the private folder (read when first needed on a request, not on every
+	 * request); without a guard, in the lock file. A guard of 3.12.10 still defines it (COPY) until it is migrated.
 	 *
 	 * @return array<string, mixed>|null
 	 */
 	private static function guard_copy() {
 		if ( null === self::$copy ) {
 			self::$copy = false;
-			$encoded    = defined( self::COPY ) ? (string) constant( self::COPY ) : '';
-			if ( '' === $encoded && ! defined( 'PNCP_LOCKDOWN_BEACON' ) ) {
+			$data       = null;
+			if ( defined( self::COPY ) ) {
+				$data = self::legacy_copy( (string) constant( self::COPY ) );
+			} elseif ( defined( 'PNCP_LOCKDOWN_BEACON' ) ) {
+				$data = self::read_snapshot_copy();
+			} else {
 				// 3.4.1: no guard file: the copy in the lock file, if there is one (see write_beacon()).
-				$file    = self::beacon_file();
-				$encoded = null === $file ? '' : $file['copy'];
+				$file = self::beacon_file();
+				$data = null === $file ? null : $file['copy'];
 			}
-			if ( '' !== $encoded ) {
-				$raw        = base64_decode( $encoded, true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- See code().
-				$data       = is_string( $raw ) ? @unserialize( $raw, array( 'allowed_classes' => false ) ) : false; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- Our own signed data, no objects.
-				self::$copy = is_array( $data ) ? $data : false;
-			}
+			self::$copy = is_array( $data ) ? $data : false;
 		}
 		$copy = self::$copy;
 		if ( ! is_array( $copy ) || ! isset( $copy['sig'], $copy['values'], $copy['admins'], $copy['time'] ) || ! is_array( $copy['values'] ) || ! is_array( $copy['admins'] ) ) {
@@ -1018,6 +1295,105 @@ final class PNCP_Seal {
 		$sig = $copy['sig'];
 		unset( $copy['sig'] );
 		return self::valid( $copy, $sig ) ? $copy : null;
+	}
+
+	/**
+	 * 3.12.11: the copy of the snapshot next to the guard, as it is on disk (signature not checked here), or null.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	private static function read_snapshot_copy() {
+		$json = self::read_json( self::snapshot_copy_path(), 16 * self::BEACON_MAX_COPY );
+		if ( null === $json || ! isset( $json['snapshot'] ) || ! is_array( $json['snapshot'] ) ) {
+			return null;
+		}
+		return self::open_copy( $json['snapshot'] );
+	}
+
+	/**
+	 * 3.12.11: the key that encrypts the protected settings in the copy of the snapshot (made from the keys of
+	 * Lockdown, key(), with its own label; never stored).
+	 *
+	 * @return string 32 bytes.
+	 */
+	private static function box_key() {
+		return hash_hmac( 'sha256', 'pncp_lockdown_values_box', self::key(), true );
+	}
+
+	/**
+	 * 3.12.11: the copy of the snapshot as it is written to snapshot.json and to lock.json: JSON (pack()), with the
+	 * values of the protected settings (which can hold API keys and payment settings) encrypted with
+	 * sodium_crypto_secretbox (XSalsa20-Poly1305, a random nonce on every write), stored as hex:
+	 * "values": {"~pncp": "box", "v": ["<nonce and ciphertext in hex, 128 digits a line>", ...]} (short lines: no
+	 * long encoded-looking string in the file). The rest (time, generations, account IDs,
+	 * keyed fingerprints, the signature) stays readable. The files are only read by ScrapeLock once WordPress has
+	 * loaded, which brings sodium_compat when PHP's sodium extension is missing. Null when neither is there: then
+	 * no copy is written, never the values in clear text.
+	 *
+	 * @param array<string, mixed> $copy The signed copy (with "sig").
+	 * @return array<string, mixed>|null
+	 */
+	private static function seal_copy( $copy ) {
+		if ( ! function_exists( 'sodium_crypto_secretbox' ) || ! isset( $copy['values'] ) ) {
+			return null;
+		}
+		$plain = json_encode( self::pack( $copy['values'] ), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- Exact flags (packed data is always valid UTF-8).
+		if ( ! is_string( $plain ) ) {
+			return null;
+		}
+		try {
+			$nonce = random_bytes( 24 );
+			$box   = sodium_crypto_secretbox( $plain, $nonce, self::box_key() );
+		} catch ( Throwable $e ) {
+			return null;
+		}
+		$out           = self::pack( $copy );
+		$out['values'] = array(
+			'~pncp' => 'box',
+			'v'     => str_split( bin2hex( $nonce . $box ), 128 ),
+		);
+		return $out;
+	}
+
+	/**
+	 * 3.12.11: the copy back from seal_copy()'s form: null when the values cannot be decrypted (changed, other keys,
+	 * or no sodium); its signature is then checked as before (guard_copy()).
+	 *
+	 * @param array<string, mixed> $data The copy as read from JSON.
+	 * @return array<string, mixed>|null
+	 */
+	private static function open_copy( $data ) {
+		$box = isset( $data['values'] ) && is_array( $data['values'] ) ? $data['values'] : null;
+		if ( null === $box || ! isset( $box['~pncp'], $box['v'] ) || 'box' !== $box['~pncp'] || ! is_array( $box['v'] ) || ! function_exists( 'sodium_crypto_secretbox_open' ) ) {
+			return null;
+		}
+		$hex = '';
+		foreach ( $box['v'] as $line ) {
+			if ( ! is_string( $line ) || ! preg_match( '/^[0-9a-f]{1,128}$/', $line ) ) {
+				return null;
+			}
+			$hex .= $line;
+		}
+		if ( ! preg_match( '/^(?:[0-9a-f]{2}){41,}$/', $hex ) ) {
+			return null; // Odd length, or shorter than a nonce and a tag.
+		}
+		$raw = (string) hex2bin( $hex );
+		try {
+			$plain = sodium_crypto_secretbox_open( substr( $raw, 24 ), substr( $raw, 0, 24 ), self::box_key() );
+		} catch ( Throwable $e ) {
+			return null;
+		}
+		$values = is_string( $plain ) ? json_decode( $plain, true ) : null;
+		if ( ! is_array( $values ) ) {
+			return null;
+		}
+		$data['values'] = null; // Keeps its place among the keys.
+		$copy = self::unpack( $data );
+		if ( ! is_array( $copy ) ) {
+			return null;
+		}
+		$copy['values'] = self::unpack( $values );
+		return $copy;
 	}
 
 	/**
@@ -1074,6 +1450,14 @@ final class PNCP_Seal {
 	 * Writes the guard for this state (removes it when not locked). Only with direct file access; without it
 	 * the lock works as before, without the copy outside the database.
 	 *
+	 * 3.12.11: three files, the data before the code: the copy of the snapshot (private folder, see
+	 * private_name()), guard.json, and then the guard itself, the shipped file as it is (code()). A request that
+	 * runs in between reads either the guard as it was (3.12.10's guard does not read the new files) or the new
+	 * guard with its data already in place: the lock is kept all the time. Each file is written to a temporary
+	 * file next to it ("<name>.tmp-<random>", never a name that ends in .php, so WordPress never loads it) and then
+	 * renamed over it; it keeps its owner, group and mode (3.12.10), a new one gets 0644 (the guard WordPress's
+	 * file mode) and, written as root, the owner of the WordPress folder.
+	 *
 	 * @param bool     $locked Locked.
 	 * @param int      $until  Until.
 	 * @param int|null $gen    Generation of the state (null: the one stored now).
@@ -1099,10 +1483,35 @@ final class PNCP_Seal {
 			$gen   = null === $gen ? (int) $state['gen'] : $gen;
 			$snap  = null === $snap ? (int) $state['snap'] : $snap;
 		}
-		$path   = self::path();
-		$code   = self::code( $locked, $until, $gen, $snap );
+		$path = self::path();
+		$code = self::code();
+		if ( '' === $code ) {
+			return false; // The plugin's own copy of the guard is missing.
+		}
 		$record = self::record( true, $until, $gen, $snap );
-		if ( is_readable( $path ) && (string) file_get_contents( $path ) === $code ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		$text   = self::guard_file_text( self::guard_data( true, (int) $until, (int) $gen, (int) $snap ) );
+		$copy   = ! is_multisite() ? self::snapshot_source( (int) $snap ) : null;
+		$sealed = null === $copy ? null : self::seal_copy( $copy );
+		if ( null === $sealed ) {
+			$copy = null; // 3.12.11: no copy rather than the protected values in clear text (no sodium).
+		}
+		$ctext = null === $sealed ? '' : self::json_text(
+			array(
+				'about'    => self::ABOUT_SNAP,
+				'snapshot' => $sealed,
+			)
+		);
+		$cpath = self::snapshot_copy_path();
+		// 3.13.0: the plugins and the theme in the private folder, not in guard.json.
+		$vtext = self::guard_values_text( self::guard_values_data( true, (int) $gen, (int) $snap ) );
+		$vpath = self::guard_values_path();
+		if ( '' === $text || '' === $vtext || ( null !== $copy && '' === $ctext ) ) {
+			return false;
+		}
+		// The copy is encrypted with a new nonce on every write: the one on disk counts as the same when it opens to
+		// the same snapshot.
+		$csame = null !== $copy && is_file( $cpath ) && self::read_snapshot_copy() === $copy;
+		if ( self::file_is( $path, $code ) && self::file_is( self::guard_data_path(), $text ) && self::file_is( $vpath, $vtext ) && ( null === $copy ? ! file_exists( $cpath ) : $csame ) ) {
 			self::$current = $record;
 			self::guard_now( time() >= (int) $until, (int) $snap );
 			return true;
@@ -1117,30 +1526,31 @@ final class PNCP_Seal {
 		if ( $filesystem->exists( $path ) && ! self::ours( $path ) ) {
 			return false; // Someone else's file with the same name: never overwritten.
 		}
-		$copy = ! is_multisite() ? self::snapshot_source( (int) $snap ) : null;
-		// Written to a temporary file next to it first and then renamed, so a request that loads the must-use
-		// plugins meanwhile never includes half a file (a fatal error for that request). The temporary name does
-		// not end in .php, so WordPress never loads it. Where that cannot be done (a folder PHP cannot create
-		// files in), the guard is written in place, as before.
-		// 3.12.10: an existing guard keeps its owner, group and mode; a new one gets WordPress's file mode and, when
-		// run as root (wp --allow-root), the owner of the WordPress folder (set on the temporary file before the
-		// rename), so PHP-FPM can still load it.
-		$meta = PNCP_File_Owner::capture( $path );
-		$mode = null !== $meta ? $meta['mode'] : FS_CHMOD_FILE;
-		$tmp  = dirname( $path ) . '/.' . self::FILE . '.' . wp_generate_password( 12, false ) . '.tmp';
-		$ok   = $filesystem->put_contents( $tmp, $code, $mode );
-		if ( $ok ) {
-			PNCP_File_Owner::restore( $tmp, $meta );
-			$ok = @rename( $tmp, $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename -- Direct access only (see filesystem()); a failure falls back to writing in place.
+		if ( ! self::ensure_dir( self::data_dir(), true ) ) {
+			return false;
 		}
-		if ( $filesystem->exists( $tmp ) ) {
-			$filesystem->delete( $tmp );
+		if ( '' !== $ctext ) {
+			if ( ! self::ensure_dir( self::guard_private_dir(), false ) || ( ! $csame && ! self::put_file( $cpath, $ctext ) ) ) {
+				return false;
+			}
+		} elseif ( file_exists( $cpath ) ) {
+			wp_delete_file( $cpath ); // Of an older snapshot: no copy for this one.
 		}
+		// The lists first: the guard follows them only with a guard.json of the same generation.
+		if ( ! self::ensure_dir( dirname( $vpath ), false ) || ( ! self::file_is( $vpath, $vtext ) && ! self::put_file( $vpath, $vtext ) ) ) {
+			return false;
+		}
+		if ( ! self::file_is( self::guard_data_path(), $text ) && ! self::put_file( self::guard_data_path(), $text ) ) {
+			return false;
+		}
+		$ok = self::file_is( $path, $code ) || self::put_file( $path, $code, defined( 'FS_CHMOD_FILE' ) ? FS_CHMOD_FILE : 0644 );
 		if ( ! $ok ) {
-			$ok = $filesystem->put_contents( $path, $code, $mode );
-		}
-		if ( $ok ) {
-			PNCP_File_Owner::restore( $path, $meta );
+			// A folder PHP cannot create files in (only change them): the guard is written in place, as before.
+			$meta = PNCP_File_Owner::capture( $path );
+			$ok   = $filesystem->put_contents( $path, $code, null !== $meta ? $meta['mode'] : ( defined( 'FS_CHMOD_FILE' ) ? FS_CHMOD_FILE : 0644 ) );
+			if ( $ok ) {
+				PNCP_File_Owner::restore( $path, $meta );
+			}
 		}
 		clearstatcache( true, $path );
 		if ( function_exists( 'opcache_invalidate' ) ) {
@@ -1150,8 +1560,216 @@ final class PNCP_Seal {
 			self::$copy    = null === $copy ? false : $copy;
 			self::$current = $record;
 			self::guard_now( time() >= (int) $until, (int) $snap );
+			self::remove_legacy_leftovers();
 		}
 		return (bool) $ok;
+	}
+
+	/**
+	 * 3.12.11: does a file hold exactly this text?
+	 *
+	 * @param string $path File.
+	 * @param string $text Text.
+	 * @return bool
+	 */
+	private static function file_is( $path, $text ) {
+		clearstatcache( true, $path );
+		return is_file( $path ) && is_readable( $path ) && (string) file_get_contents( $path ) === $text; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+	}
+
+	/**
+	 * 3.12.11: writes a file of Lockdown whole: into "<name>.tmp-<random>" next to it (never hidden, never a name
+	 * that ends in .php), then renamed over it, so a reader gets the old or the new content, never half a file.
+	 * 3.12.10: an existing file keeps its owner, group and mode; a new one gets $mode and, written as root, the
+	 * owner of the WordPress folder (set on the temporary file before the rename).
+	 *
+	 * @param string $path File.
+	 * @param string $text Content.
+	 * @param int    $mode Mode of a new file.
+	 * @return bool
+	 */
+	private static function put_file( $path, $text, $mode = 0644 ) {
+		// phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions -- Direct writes on purpose (WP_Filesystem may need FTP); a failure is the answer.
+		$meta = PNCP_File_Owner::capture( $path );
+		$name = basename( $path );
+		$tmp  = dirname( $path ) . '/' . ( '.php' === substr( $name, -4 ) ? substr( $name, 0, -4 ) : $name ) . '.tmp-' . wp_generate_password( 10, false );
+		if ( strlen( $text ) !== @file_put_contents( $tmp, $text, LOCK_EX ) ) {
+			@unlink( $tmp );
+			return false;
+		}
+		@chmod( $tmp, null !== $meta ? $meta['mode'] : $mode );
+		PNCP_File_Owner::restore( $tmp, $meta );
+		if ( ! @rename( $tmp, $path ) ) {
+			@unlink( $tmp );
+			return false;
+		}
+		PNCP_File_Owner::restore( $path, $meta );
+		// phpcs:enable
+		clearstatcache( true, $path );
+		return true;
+	}
+
+	/**
+	 * 3.12.11: makes a data folder of Lockdown (only inside a folder that is there already) with an
+	 * index.html (no folder listing) and, with $deny, an .htaccess that denies all access (Apache). A private
+	 * folder gets no .htaccess of its own (the one of the folder above covers it). 3.12.10: 0755, and created as
+	 * root, the owner of the WordPress folder.
+	 *
+	 * @param string $dir  Folder.
+	 * @param bool   $deny With the .htaccess.
+	 * @return bool Whether the folder is there and PHP can write to it.
+	 */
+	public static function ensure_dir( $dir, $deny ) {
+		// phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions -- Direct writes on purpose (WP_Filesystem may need FTP); a failure is the answer.
+		if ( file_exists( $dir ) && ! is_dir( $dir ) ) {
+			return false; // A file of that name: not ours, never replaced.
+		}
+		if ( ! is_dir( $dir ) ) {
+			$parent = dirname( $dir );
+			if ( ! is_dir( $parent ) || ! wp_is_writable( $parent ) || ! @mkdir( $dir, 0755 ) ) {
+				return false;
+			}
+			@chmod( $dir, 0755 ); // Whatever the umask (root's 077 gave 0700).
+			PNCP_File_Owner::restore( $dir, null );
+		}
+		if ( ! wp_is_writable( $dir ) ) {
+			return false;
+		}
+		$files = array( 'index.html' => self::DIR_INDEX );
+		if ( $deny ) {
+			$files['.htaccess'] = self::BEACON_HTACCESS;
+		}
+		foreach ( $files as $file => $content ) {
+			if ( ! file_exists( $dir . '/' . $file ) && false !== @file_put_contents( $dir . '/' . $file, $content ) ) {
+				@chmod( $dir . '/' . $file, 0644 );
+				PNCP_File_Owner::restore( $dir . '/' . $file, null );
+			}
+		}
+		// phpcs:enable
+		return true;
+	}
+
+	/**
+	 * 3.12.11: removes a folder of Lockdown when nothing else is in it: its index.html, .htaccess and the index.php of
+	 * 3.12.10 go only when they are exactly ScrapeLock's, and the folder only when it is empty then.
+	 *
+	 * @param string $dir Folder.
+	 */
+	private static function tidy_dir( $dir ) {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+		$ours  = array(
+			'index.html' => self::DIR_INDEX,
+			'.htaccess'  => self::BEACON_HTACCESS,
+			'index.php'  => self::BEACON_INDEX,
+		);
+		$names = @scandir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Unreadable = kept.
+		if ( false === $names || array() !== array_diff( $names, array( '.', '..' ), array_keys( $ours ) ) ) {
+			return;
+		}
+		foreach ( $ours as $file => $content ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+			if ( is_file( $dir . '/' . $file ) && @file_get_contents( $dir . '/' . $file ) === $content ) {
+				wp_delete_file( $dir . '/' . $file );
+			}
+		}
+		@rmdir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Only succeeds when empty (nothing of someone else is removed).
+		clearstatcache();
+	}
+
+	/**
+	 * 3.12.11: the private folders ("data-" and 20 hex digits) in a folder of Lockdown, whatever the keys they were
+	 * made with (so they can be removed after the keys changed).
+	 *
+	 * @param string $dir Folder.
+	 * @return string[]
+	 */
+	private static function private_dirs( $dir ) {
+		$out = array();
+		foreach ( (array) glob( $dir . '/data-*', GLOB_ONLYDIR ) as $sub ) {
+			if ( is_string( $sub ) && preg_match( '/^data-[0-9a-f]{20}$/', basename( $sub ) ) ) {
+				$out[] = $sub;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * 3.12.11: removes the files of a private folder (only the names ScrapeLock writes, and its temporary files),
+	 * and the folder when it is empty then.
+	 *
+	 * @param string   $dir   Private folder.
+	 * @param string[] $names The file names.
+	 */
+	private static function remove_private( $dir, $names ) {
+		foreach ( $names as $name ) {
+			if ( is_file( $dir . '/' . $name ) ) {
+				wp_delete_file( $dir . '/' . $name );
+			}
+		}
+		foreach ( (array) glob( $dir . '/*.json.tmp-*' ) as $file ) {
+			if ( is_string( $file ) ) {
+				wp_delete_file( $file );
+			}
+		}
+		self::tidy_dir( $dir );
+	}
+
+	/**
+	 * 3.12.11: removes guard.json, the copy of the snapshot (in every private folder, whatever the keys), their
+	 * temporary files and, when nothing else is left in it, the data folder. The counters are removed by
+	 * PNCP_Lockdown::fails_remove().
+	 */
+	private static function remove_guard_data() {
+		$dir = self::data_dir();
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+		if ( is_file( self::guard_data_path() ) ) {
+			wp_delete_file( self::guard_data_path() );
+		}
+		foreach ( (array) glob( $dir . '/*.json.tmp-*' ) as $file ) {
+			if ( is_string( $file ) ) {
+				wp_delete_file( $file );
+			}
+		}
+		foreach ( self::private_dirs( $dir ) as $sub ) {
+			self::remove_private( $sub, array( self::SNAP_FILE, self::GUARD_VALUES ) );
+		}
+		self::tidy_dir( $dir );
+	}
+
+	/**
+	 * Removes the guard file, only if it is ours (not its data).
+	 */
+	private static function delete_guard_file() {
+		$path = self::path();
+		if ( file_exists( $path ) && self::ours( $path ) ) {
+			wp_delete_file( $path );
+			if ( function_exists( 'opcache_invalidate' ) ) {
+				opcache_invalidate( $path, true );
+			}
+		}
+	}
+
+	/**
+	 * 3.12.11: the temporary files of the guard file: "scrapelock-lockdown-guard.tmp-<random>", and the hidden
+	 * ".scrapelock-lockdown-guard.php.<random>.tmp" of 3.12.10 and older (left only if a write was cut off).
+	 */
+	private static function remove_legacy_leftovers() {
+		$mu = PNCP_Paths::mu_plugins();
+		foreach ( array_merge( (array) glob( $mu . '/scrapelock-lockdown-guard.tmp-*' ), (array) glob( $mu . '/.' . self::FILE . '.*.tmp' ) ) as $file ) {
+			if ( is_string( $file ) && is_file( $file ) ) {
+				wp_delete_file( $file );
+			}
+		}
+		// 3.12.10's index.php of the data folder: an index.html is there now.
+		$dir = self::data_dir();
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		if ( is_file( $dir . '/index.html' ) && is_file( $dir . '/index.php' ) && self::BEACON_INDEX === @file_get_contents( $dir . '/index.php' ) ) {
+			wp_delete_file( $dir . '/index.php' );
+		}
 	}
 
 	/**
@@ -1180,24 +1798,23 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * Removes the guard, only if it is ours.
+	 * Removes the guard, only if it is ours, with its data (guard.json, the copy of the snapshot, the counters)
+	 * and the lock file (3.4.1). 3.12.11: also the files of 3.12.10 (the guard with its data inside, fails.php,
+	 * index.php). The guard first, so it never runs without its data.
 	 */
 	public static function remove_guard() {
-		PNCP_Lockdown::fails_remove(); // The copy of the wrong-code counters (file and folder) goes with the guard.
+		self::delete_guard_file();
+		PNCP_Lockdown::fails_remove(); // The copy of the wrong-code counters goes with the guard.
 		self::remove_beacon(); // 3.4.1: and the lock file written when the guard could not be.
-		$path = self::path();
-		if ( file_exists( $path ) && self::ours( $path ) ) {
-			wp_delete_file( $path );
-			if ( function_exists( 'opcache_invalidate' ) ) {
-				opcache_invalidate( $path, true );
-			}
-		}
+		self::remove_guard_data();
+		self::remove_legacy_leftovers();
+		self::tidy_dir( self::data_dir() );
 		PNCP_Early::remove_dir(); // 3.4.3: and the mu-plugins folder, if ScrapeLock created it and it is now empty.
 	}
 
 	/**
-	 * Is the guard exactly the file ScrapeLock writes for the lock as it is stored now (nothing changed or added
-	 * by hand)? Used by the file integrity check, as the guard is written again on every change of the lock.
+	 * Is the guard exactly the file ScrapeLock ships, with guard.json for the lock as it is stored now (nothing
+	 * changed or added by hand)? Used by the file integrity check.
 	 *
 	 * @return bool
 	 */
@@ -1206,12 +1823,16 @@ final class PNCP_Seal {
 		if ( ! self::ours( $path ) || '' !== PNCP_Lockdown::tampered() ) {
 			return false;
 		}
-		$state  = PNCP_Lockdown::state();
-		$locked = ! empty( $state['locked'] );
-		if ( ! $locked ) {
+		$state = PNCP_Lockdown::state();
+		if ( empty( $state['locked'] ) || ! self::file_is( $path, self::code() ) ) {
 			return false;
 		}
-		return (string) file_get_contents( $path ) === self::code( true, (int) $state['until'], (int) $state['gen'], (int) $state['snap'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		$data = self::read_guard_data();
+		if ( null === $data || ! isset( $data['beacon'] ) || ! is_array( $data['beacon'] ) ) {
+			return false;
+		}
+		$record = self::guard_record( (string) json_encode( $data['beacon'] ) ); // phpcs:ignore WordPress.WP.AlternativeFunctions.json_encode_json_encode -- As the guard encodes it.
+		return self::record( true, (int) $state['until'], (int) $state['gen'], (int) $state['snap'] ) === $record;
 	}
 
 	/**
@@ -1232,7 +1853,7 @@ final class PNCP_Seal {
 	 */
 	public static function can_write_guard() {
 		$path = self::path();
-		if ( self::ours( $path ) && wp_is_writable( $path ) ) {
+		if ( self::ours( $path ) && wp_is_writable( $path ) && ( ! is_dir( self::data_dir() ) || wp_is_writable( self::data_dir() ) ) ) {
 			return true;
 		}
 		if ( file_exists( $path ) && ! self::ours( $path ) ) {
@@ -1258,6 +1879,147 @@ final class PNCP_Seal {
 		}
 		$head = (string) file_get_contents( $path, false, null, 0, 200 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
 		return false !== strpos( $head, 'Plugin Name: ' . self::MARKER );
+	}
+
+	/* ---------- 3.12.11: the files of 3.12.10 and older, read once more and replaced ---------- */
+
+	/**
+	 * 3.12.11: the guard file on disk when it is one of 3.12.10 or older (its data written into the PHP code
+	 * itself), otherwise ''.
+	 *
+	 * @return string
+	 */
+	private static function legacy_guard_code() {
+		$path = self::path();
+		if ( ! self::ours( $path ) ) {
+			return '';
+		}
+		$code = (string) file_get_contents( $path ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		return false !== strpos( $code, "define( 'PNCP_LOCKDOWN_BEACON', '" ) ? $code : '';
+	}
+
+	/**
+	 * 3.12.11: the signed record in a guard file of 3.12.10 or older (as var_export() wrote it), or null.
+	 *
+	 * @param string $code The guard file.
+	 * @return string|null
+	 */
+	private static function legacy_guard_json( $code ) {
+		if ( ! preg_match( "/define\\( 'PNCP_LOCKDOWN_BEACON', '((?:[^'\\\\]|\\\\.)*)' \\);/", $code, $match ) ) {
+			return null;
+		}
+		return strtr(
+			$match[1],
+			array(
+				'\\\\' => '\\',
+				"\\'"  => "'",
+			)
+		);
+	}
+
+	/**
+	 * 3.12.11: the copy of the snapshot in the format of 3.12.10 and older (the guard's constant COPY, the "copy" of
+	 * the lock file): base64 of serialize(). Read only to move it into the new files, as data only (no objects);
+	 * the caller checks its signature.
+	 *
+	 * @param string $encoded The encoded copy.
+	 * @return array<string, mixed>|null
+	 */
+	private static function legacy_copy( $encoded ) {
+		if ( '' === $encoded ) {
+			return null;
+		}
+		$raw  = base64_decode( $encoded, true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Reads the format of 3.12.10 once, to replace it.
+		$data = is_string( $raw ) ? @unserialize( $raw, array( 'allowed_classes' => false ) ) : false; // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- Our own signed data of 3.12.10, no objects.
+		return is_array( $data ) ? $data : null;
+	}
+
+	/**
+	 * 3.12.11: moves the files of the lock written by 3.12.10 and older into the new ones, without unlocking the site
+	 * for a moment: on the upgrade, in the hourly check and on the first page of wp-admin that finds them.
+	 *
+	 * - The guard with its data inside (PHP code generated per site, the copy of the snapshot as base64 of
+	 *   serialize()): its signed record is read from the file itself (never from the database, which may have been
+	 *   changed) and written again with write_guard(): snapshot.json and guard.json first, then the shipped guard
+	 *   over the old one. A guard whose record does not match the keys is left as it is (and is reported as before).
+	 * - The lock file lock-<hex>.php ("<?php exit; ?>" and JSON, with the copy as base64 of serialize()): written
+	 *   again as lock.json in the private folder with the same record, address and lock time, then removed. Next to a
+	 *   guard (which replaces it) it is only removed.
+	 * - The copies of the wrong-code counters fails.php and fails-<hex>.php: moved into fails.json, then removed.
+	 * - The index.php of those folders (an index.html is written instead) and temporary files of a cut-off write.
+	 *
+	 * @return string[] The new files written for the lock.
+	 */
+	public static function migrate_files() {
+		$done   = array();
+		$legacy = self::legacy_guard_code();
+		if ( '' !== $legacy ) {
+			$json   = self::legacy_guard_json( $legacy );
+			$record = null === $json ? null : self::guard_record( $json );
+			if ( null !== $record && $record['locked'] && isset( $record['gen'], $record['snap'] ) ) {
+				if ( ! defined( self::COPY ) && ( null === self::$copy || false === self::$copy ) && preg_match( "/define\\( '" . self::COPY . "', '([A-Za-z0-9+\\/=]+)' \\);/", $legacy, $match ) ) {
+					// This request did not load that guard (the copy is in the file only).
+					$copy       = self::legacy_copy( $match[1] );
+					self::$copy = null === $copy ? false : $copy;
+				}
+				if ( self::write_guard( true, (int) $record['until'], (int) $record['gen'], (int) $record['snap'] ) ) {
+					$done[] = self::path();
+				}
+			}
+		}
+		clearstatcache();
+		$file = self::read_beacon_file();
+		if ( false !== $file && ! empty( $file['legacy'] ) && $file['record']['locked'] ) {
+			if ( self::guard_installed() ) {
+				// The guard keeps the lock (write_lock_files() removes a lock file once the guard is written).
+				if ( '' === self::legacy_guard_code() && null !== self::read_guard_data() ) {
+					self::remove_beacon();
+				}
+			} else {
+				$rec                 = $file['record'];
+				self::$file          = $file;
+				self::$file_at_start = true;
+				self::$copy          = null;
+				$copy                = is_multisite() || ! isset( $rec['snap'] ) ? null : self::snapshot_source( (int) $rec['snap'] );
+				if ( self::write_beacon_record( $rec, (string) $file['mail'], (int) $file['since'], $copy ) ) {
+					$done[] = self::beacon_path();
+				}
+			}
+		}
+		PNCP_Lockdown::fails_migrate();
+		if ( '' === self::legacy_guard_code() ) {
+			self::remove_legacy_leftovers();
+		}
+		foreach ( self::beacon_dirs() as $dir ) {
+			foreach ( (array) glob( $dir . '/.lock-*.tmp' ) as $tmp ) {
+				if ( is_string( $tmp ) ) {
+					wp_delete_file( $tmp );
+				}
+			}
+		}
+		return $done;
+	}
+
+	/**
+	 * 3.12.11: on a page of wp-admin, moves the files of 3.12.10 (migrate_files()) as soon as they are found: the
+	 * guard of 3.12.10 ran on this request (it defines the copy, or its record without PNCP_LOCKDOWN_GUARD), or the
+	 * lock file or the counters are still in the old format. Costs nothing once they are moved.
+	 */
+	public static function maybe_migrate() {
+		if ( defined( self::COPY ) || ( defined( 'PNCP_LOCKDOWN_BEACON' ) && ! defined( 'PNCP_LOCKDOWN_GUARD' ) ) ) {
+			self::migrate_files();
+			return;
+		}
+		// 3.13.0: the guard of 3.12.11 to 3.12.13 ran (version 2), or guard.json still lists the plugins and the
+		// theme (the guard says so with PNCP_LOCKDOWN_GUARD_INLINE): written again with the lists in the private folder.
+		$ran = self::guard_version_ran();
+		if ( ( $ran > 0 && $ran < 3 ) || defined( 'PNCP_LOCKDOWN_GUARD_INLINE' ) ) {
+			self::migrate_guard_values();
+		}
+		$file = self::beacon_file();
+		if ( ( null !== $file && ! empty( $file['legacy'] ) ) || file_exists( PNCP_Lockdown::fails_file_legacy_php() ) ) {
+			self::migrate_files();
+		}
 	}
 
 	/* ---------- 3.4.1: the lock file, when the guard cannot be written ---------- */
@@ -1288,7 +2050,8 @@ final class PNCP_Seal {
 	/**
 	 * The folders the lock file may be written to, in order: wp-content/uploads/scrapelock-lockdown, then
 	 * wp-content/scrapelock-lockdown. Always from WP_CONTENT_DIR (wp-config.php), never from a setting in the
-	 * database (such as the uploads path), so the database cannot make ScrapeLock look elsewhere.
+	 * database (such as the uploads path), so the database cannot make ScrapeLock look elsewhere. 3.12.11: the lock
+	 * file and its counters are in the private folder of the first one (beacon_private()).
 	 *
 	 * @return string[] Without a trailing slash.
 	 */
@@ -1314,46 +2077,70 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * The name of the lock file: made from the keys, so it cannot be guessed (on a server that would show the
-	 * file's text instead of running it, nobody finds it).
+	 * 3.12.11: the private folder in one of the lock file's folders (see private_name()).
+	 *
+	 * @param string $dir One of beacon_dirs().
+	 * @return string
+	 */
+	public static function beacon_private( $dir ) {
+		return $dir . '/' . self::private_name();
+	}
+
+	/**
+	 * 3.12.11: the folder of the lock file as shown to the owner (the private folder's name is not shown).
+	 *
+	 * @return string '' when there is no lock file.
+	 */
+	public static function beacon_folder() {
+		$path = self::beacon_path();
+		if ( '' === $path ) {
+			return '';
+		}
+		$dir = dirname( $path );
+		return in_array( $dir, self::beacon_dirs(), true ) ? $dir : dirname( $dir );
+	}
+
+	/**
+	 * 3.4.1 to 3.12.10: the name of the lock file (lock-<hex>.php), made from the keys. Read once more and replaced
+	 * (migrate_files()).
 	 *
 	 * @return string
 	 */
-	private static function beacon_name() {
+	private static function legacy_beacon_name() {
 		return 'lock-' . substr( hash_hmac( 'sha256', 'pncp_lockdown_beacon_name', self::key() ), 0, 20 ) . '.php';
 	}
 
 	/**
-	 * 3.4.1: the name of the copy of the wrong-code counters kept next to the lock file (see
-	 * PNCP_Lockdown::fails_read()). Made from the keys too, so it cannot be guessed.
+	 * 3.4.1 to 3.12.10: the name of the copy of the wrong-code counters next to the lock file (fails-<hex>.php).
 	 *
 	 * @return string
 	 */
-	private static function beacon_fails_name() {
+	private static function legacy_fails_name() {
 		return 'fails-' . substr( hash_hmac( 'sha256', 'pncp_lockdown_beacon_fails', self::key() ), 0, 20 ) . '.php';
 	}
 
 	/**
 	 * 3.4.1: where the copy of the wrong-code counters goes while the lock is kept by the lock file instead of
-	 * the guard: next to the lock file ('' when there is no lock file).
+	 * the guard: next to the lock file, fails.json in the private folder ('' when there is no lock file).
 	 *
 	 * @return string
 	 */
 	public static function beacon_fails_path() {
-		$path = self::beacon_path();
-		return '' === $path ? '' : dirname( $path ) . '/' . self::beacon_fails_name();
+		$folder = self::beacon_folder();
+		return '' === $folder ? '' : self::beacon_private( $folder ) . '/' . self::FAILS_FILE;
 	}
 
 	/**
-	 * 3.4.1: every place a copy of the counters next to a lock file may be (one per folder of beacon_dirs()).
+	 * 3.4.1: every place a copy of the counters next to a lock file may be (in each folder of beacon_dirs(), and
+	 * 3.12.11: the fails-<hex>.php of 3.12.10 there).
 	 *
 	 * @return string[]
 	 */
 	public static function beacon_fails_paths() {
-		$name  = self::beacon_fails_name();
 		$paths = array();
 		foreach ( self::beacon_dirs() as $dir ) {
-			$paths[] = $dir . '/' . $name;
+			$paths[] = self::beacon_private( $dir ) . '/' . self::FAILS_FILE;
+			$paths[] = $dir . '/' . self::legacy_fails_name();
 		}
 		return $paths;
 	}
@@ -1388,7 +2175,7 @@ final class PNCP_Seal {
 	 * guard file: one check per folder while there is none), or null when there is none or it does not match
 	 * its signature.
 	 *
-	 * @return array{record: array{locked:bool, until:int, gen?:int, snap?:int}, mail: string, since: int, copy: string, path: string}|null
+	 * @return array{record: array{locked:bool, until:int, gen?:int, snap?:int}, mail: string, since: int, copy: array<string, mixed>|null, path: string, legacy: bool}|null
 	 */
 	private static function beacon_file() {
 		if ( null === self::$file ) {
@@ -1407,7 +2194,7 @@ final class PNCP_Seal {
 	 * @return array<string, mixed>|false
 	 */
 	private static function kept_beacon_file() {
-		$key = 'pncp_beacon_' . md5( self::beacon_name() );
+		$key = self::beacon_cache_key();
 		if ( PNCP_Defer::active() ) {
 			$kept = PNCP_Defer::get( $key );
 			if ( is_array( $kept ) || 0 === $kept ) {
@@ -1422,10 +2209,20 @@ final class PNCP_Seal {
 	}
 
 	/**
+	 * 3.12.11: the name of the copy kept for visitors' requests (another one than 3.12.10's, whose copy of the
+	 * snapshot was a text).
+	 *
+	 * @return string
+	 */
+	private static function beacon_cache_key() {
+		return 'pncp_beacon2_' . md5( self::private_name() );
+	}
+
+	/**
 	 * 3.12.9: the lock file was written or removed: the copy kept for visitors' requests goes (kept_beacon_file()).
 	 */
 	private static function forget_beacon() {
-		PNCP_Defer::delete( 'pncp_beacon_' . md5( self::beacon_name() ) );
+		PNCP_Defer::delete( self::beacon_cache_key() );
 	}
 
 	/**
@@ -1439,32 +2236,54 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * Reads the lock file from the first folder that has a genuine one.
+	 * Reads the lock file from the first folder that has a genuine one. 3.12.11: lock.json in the private folder, or
+	 * else the lock-<hex>.php of 3.12.10 and older (until migrate_files() has replaced it).
 	 *
 	 * @return array<string, mixed>|false
 	 */
 	private static function read_beacon_file() {
-		$name = self::beacon_name();
 		foreach ( self::beacon_dirs() as $dir ) {
-			$path = $dir . '/' . $name;
-			if ( ! is_file( $path ) ) {
-				continue;
+			$path = self::beacon_private( $dir ) . '/' . self::LOCK_FILE;
+			if ( is_file( $path ) ) {
+				$data = self::parse_beacon( $path );
+				if ( null !== $data ) {
+					return $data;
+				}
 			}
-			$data = self::parse_beacon( $path );
-			if ( null !== $data ) {
-				return $data;
+			$old = $dir . '/' . self::legacy_beacon_name();
+			if ( is_file( $old ) ) {
+				$data = self::parse_legacy_beacon( $old );
+				if ( null !== $data ) {
+					return $data;
+				}
 			}
 		}
 		return false;
 	}
 
 	/**
-	 * The signed content of a lock file, or null.
+	 * 3.12.11: the signed content of a lock file (lock.json), or null.
 	 *
 	 * @param string $path File.
 	 * @return array<string, mixed>|null
 	 */
 	private static function parse_beacon( $path ) {
+		$data = self::read_json( $path, 4 * self::BEACON_MAX_COPY );
+		if ( null === $data || ! isset( $data['beacon'], $data['mail'], $data['since'], $data['xsig'] ) || ! is_array( $data['beacon'] ) ) {
+			return null;
+		}
+		$copy = isset( $data['copy'] ) && is_array( $data['copy'] ) ? self::open_copy( $data['copy'] ) : null;
+		return self::beacon_entry( $data['beacon'], $data['mail'], $data['since'], $data['xsig'], $copy, $path, false );
+	}
+
+	/**
+	 * 3.4.1 to 3.12.10: the signed content of a lock file lock-<hex>.php (BEACON_HEAD, then JSON with the record as
+	 * text and the copy as base64 of serialize()), or null.
+	 *
+	 * @param string $path File.
+	 * @return array<string, mixed>|null
+	 */
+	private static function parse_legacy_beacon( $path ) {
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file; unreadable = none.
 		$text = @file_get_contents( $path, false, null, 0, 2 * self::BEACON_MAX_COPY );
 		if ( ! is_string( $text ) || 0 !== strpos( $text, self::BEACON_HEAD ) ) {
@@ -1475,21 +2294,43 @@ final class PNCP_Seal {
 			return null;
 		}
 		$beacon = json_decode( $data['beacon'], true );
-		if ( ! is_array( $beacon ) || ! isset( $beacon['locked'], $beacon['until'], $beacon['sig'] ) ) {
+		if ( ! is_array( $beacon ) ) {
+			return null;
+		}
+		$copy = isset( $data['copy'] ) && is_string( $data['copy'] ) ? self::legacy_copy( $data['copy'] ) : null;
+		return self::beacon_entry( $beacon, $data['mail'], $data['since'], $data['xsig'], $copy, $path, true );
+	}
+
+	/**
+	 * The lock file's content, if its record and the record with the address and the lock time match their
+	 * signatures (otherwise null).
+	 *
+	 * @param array<string, mixed>      $beacon The signed record.
+	 * @param mixed                     $mail   The address alerts go to.
+	 * @param mixed                     $since  The lock time.
+	 * @param mixed                     $xsig   The signature of the record with the address and the lock time.
+	 * @param array<string, mixed>|null $copy   The copy of the snapshot (its signature is checked when used).
+	 * @param string                    $path   File.
+	 * @param bool                      $legacy Written by 3.12.10 or older.
+	 * @return array<string, mixed>|null
+	 */
+	private static function beacon_entry( $beacon, $mail, $since, $xsig, $copy, $path, $legacy ) {
+		if ( ! isset( $beacon['locked'], $beacon['until'], $beacon['sig'] ) || ! is_scalar( $mail ) || ! is_scalar( $since ) ) {
 			return null;
 		}
 		$record = self::record( $beacon['locked'], $beacon['until'], isset( $beacon['gen'] ) ? $beacon['gen'] : null, isset( $beacon['snap'] ) ? $beacon['snap'] : null );
-		$mail   = (string) $data['mail'];
-		$since  = (int) $data['since'];
-		if ( ! self::valid( $record, $beacon['sig'] ) || ! self::valid( array( 'pncp_lockdown_beacon', $record, $mail, $since ), $data['xsig'] ) ) {
+		$mail   = (string) $mail;
+		$since  = (int) $since;
+		if ( ! self::valid( $record, $beacon['sig'] ) || ! self::valid( array( 'pncp_lockdown_beacon', $record, $mail, $since ), $xsig ) ) {
 			return null;
 		}
 		return array(
 			'record' => $record,
 			'mail'   => $mail,
 			'since'  => $since,
-			'copy'   => isset( $data['copy'] ) && is_string( $data['copy'] ) ? $data['copy'] : '',
+			'copy'   => $copy,
 			'path'   => $path,
+			'legacy' => (bool) $legacy,
 		);
 	}
 
@@ -1504,9 +2345,7 @@ final class PNCP_Seal {
 			return false; // There was none when this request first looked.
 		}
 		$before = self::beacon_file();
-		foreach ( self::beacon_dirs() as $dir ) {
-			clearstatcache( true, $dir . '/' . self::beacon_name() );
-		}
+		clearstatcache();
 		$now        = self::read_beacon_file();
 		self::$file = $now;
 		self::$copy = null;
@@ -1543,10 +2382,11 @@ final class PNCP_Seal {
 	 * Writes the lock file (removes it when not locked): used when the guard file cannot be written (the owner
 	 * locked with "Lock without the guard file"). A signed copy of the lock outside the database: the lock
 	 * flag, the generation of the state and of the snapshot, the lock time, the address alerts go to and, when
-	 * it is not too large, the signed copy of the snapshot (as in the guard file). While it is there, a site
+	 * it is not too large, the signed copy of the snapshot (as next to the guard). While it is there, a site
 	 * whose Lockdown data was deleted or changed in the database stays locked, and its protected settings are
 	 * put back from the copy. Written directly by PHP (not through WP_Filesystem, which may need FTP), to a
-	 * temporary file first and then renamed, so a request never reads half a file.
+	 * temporary file first and then renamed, so a request never reads half a file. 3.12.11: lock.json (plain
+	 * JSON) in the private folder of the first folder of beacon_dirs() that can be written.
 	 *
 	 * @param bool     $locked Locked.
 	 * @param int      $until  Until.
@@ -1564,34 +2404,44 @@ final class PNCP_Seal {
 		$snap  = null === $snap ? (int) $state['snap'] : (int) $snap;
 		$old   = self::beacon_file();
 		$since = '' === PNCP_Lockdown::tampered() ? (int) $state['since'] : ( null === $old ? 0 : (int) $old['since'] );
-		$mail  = self::beacon_mail();
-		$rec   = self::record( true, $until, $gen, $snap );
-		$data  = array(
-			'beacon' => (string) wp_json_encode( array_merge( $rec, array( 'sig' => self::sign( $rec ) ) ) ),
+		$copy  = is_multisite() ? null : self::snapshot_source( $snap );
+		return self::write_beacon_record( self::record( true, $until, $gen, $snap ), self::beacon_mail(), $since, $copy );
+	}
+
+	/**
+	 * 3.12.11: writes lock.json for a record (see write_beacon()), into the first folder that can be written; the
+	 * lock files in the other folders, and those of 3.12.10 in this one, are removed once it is written.
+	 *
+	 * @param array{locked:bool, until:int, gen?:int, snap?:int} $rec   The record.
+	 * @param string                                             $mail  The address alerts go to.
+	 * @param int                                                $since The lock time.
+	 * @param array<string, mixed>|null                          $copy  The signed copy of the snapshot, or null.
+	 * @return bool
+	 */
+	private static function write_beacon_record( $rec, $mail, $since, $copy ) {
+		$data = array(
+			'about'  => self::ABOUT_LOCK,
+			'beacon' => array_merge( $rec, array( 'sig' => self::sign( $rec ) ) ),
 			'mail'   => $mail,
 			'since'  => $since,
 			'xsig'   => self::sign( array( 'pncp_lockdown_beacon', $rec, $mail, $since ) ),
 		);
-		$copy  = is_multisite() ? null : self::snapshot_source( $snap );
 		if ( null !== $copy ) {
-			$encoded = base64_encode( serialize( $copy ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize, WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- As in the guard (code()): our own signed data, read back with allowed_classes off.
-			if ( strlen( $encoded ) <= self::BEACON_MAX_COPY ) {
-				$data['copy'] = $encoded;
+			$packed = self::seal_copy( $copy );
+			if ( null !== $packed && strlen( self::json_text( array( 'copy' => $packed ) ) ) <= self::BEACON_MAX_COPY ) {
+				$data['copy'] = $packed;
 			} else {
 				$copy = null;
 			}
 		}
-		// "<" and ">" escaped: nothing after the first line can open PHP again (see beacon_inert()).
-		$json = wp_json_encode( $data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT );
-		if ( ! is_string( $json ) ) {
+		$text = self::json_text( $data );
+		if ( '' === $text ) {
 			return false;
 		}
-		$text    = self::BEACON_HEAD . $json;
-		$name    = self::beacon_name();
 		$written = '';
 		foreach ( self::beacon_dirs() as $dir ) {
-			if ( self::beacon_put( $dir, $name, $text ) ) {
-				$written = $dir . '/' . $name;
+			if ( self::beacon_put( $dir, $text ) ) {
+				$written = $dir;
 				break;
 			}
 		}
@@ -1599,7 +2449,7 @@ final class PNCP_Seal {
 			return false;
 		}
 		foreach ( self::beacon_dirs() as $dir ) {
-			if ( $dir . '/' . $name !== $written ) {
+			if ( $dir !== $written ) {
 				self::remove_beacon_in( $dir ); // Only the file just written counts.
 			}
 		}
@@ -1607,72 +2457,38 @@ final class PNCP_Seal {
 			'record' => $rec,
 			'mail'   => $mail,
 			'since'  => $since,
-			'copy'   => isset( $data['copy'] ) ? $data['copy'] : '',
-			'path'   => $written,
+			'copy'   => $copy,
+			'path'   => self::beacon_private( $written ) . '/' . self::LOCK_FILE,
+			'legacy' => false,
 		);
 		self::$file_at_start = true;
 		self::$copy          = null === $copy ? false : $copy;
 		self::$current       = $rec;
 		self::forget_beacon();
+		// 3.12.11: the counters of 3.12.10 next to an old lock file are moved first, then its files go.
+		PNCP_Lockdown::fails_migrate();
+		self::remove_legacy_beacon_in( $written );
 		return true;
 	}
 
 	/**
-	 * Writes the lock file into one folder (created with an index.php and an .htaccess that denies access).
+	 * Writes the lock file into one folder: the folder (with an index.html and an .htaccess that denies access),
+	 * its private folder (with an index.html), and lock.json in it.
 	 *
-	 * @param string $dir  Folder.
-	 * @param string $name File name.
+	 * @param string $dir  One of beacon_dirs().
 	 * @param string $text Content.
 	 * @return bool Whether the file holds exactly this content now.
 	 */
-	private static function beacon_put( $dir, $name, $text ) {
-		// phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions -- Direct writes on purpose (WP_Filesystem may need FTP here); a failure means "try the next folder".
-		if ( file_exists( $dir ) && ! is_dir( $dir ) ) {
+	private static function beacon_put( $dir, $text ) {
+		$private = self::beacon_private( $dir );
+		if ( ! self::ensure_dir( $dir, true ) || ! self::ensure_dir( $private, false ) ) {
 			return false;
 		}
-		if ( ! is_dir( $dir ) ) {
-			$parent = dirname( $dir );
-			if ( ! is_dir( $parent ) || ! wp_is_writable( $parent ) || ! @mkdir( $dir, 0755 ) ) {
-				return false;
-			}
-			// 3.12.10: 0755 whatever the umask (root's 077 gave 0700), and created as root, the WordPress folder's owner.
-			@chmod( $dir, 0755 );
-			PNCP_File_Owner::restore( $dir, null );
-		}
-		if ( ! wp_is_writable( $dir ) ) {
-			return false;
-		}
-		$path = $dir . '/' . $name;
-		if ( is_file( $path ) && (string) @file_get_contents( $path ) === $text ) {
+		$path = $private . '/' . self::LOCK_FILE;
+		if ( self::file_is( $path, $text ) ) {
 			return true;
 		}
-		foreach ( array(
-			'index.php' => self::BEACON_INDEX,
-			'.htaccess' => self::BEACON_HTACCESS,
-		) as $file => $content ) {
-			if ( ! file_exists( $dir . '/' . $file ) && false !== @file_put_contents( $dir . '/' . $file, $content ) ) {
-				@chmod( $dir . '/' . $file, 0644 ); // 3.12.10: see below.
-				PNCP_File_Owner::restore( $dir . '/' . $file, null );
-			}
-		}
-		// 3.12.10: the lock file keeps its owner and mode; a new one is 0644 and, written as root, belongs to the
-		// owner of the WordPress folder. Set on the temporary file, before the rename.
-		$meta = PNCP_File_Owner::capture( $path );
-		$tmp  = $dir . '/.' . $name . '.' . wp_generate_password( 12, false ) . '.tmp';
-		if ( strlen( $text ) !== @file_put_contents( $tmp, $text, LOCK_EX ) ) {
-			@unlink( $tmp );
-			return false;
-		}
-		@chmod( $tmp, null !== $meta ? $meta['mode'] : 0644 );
-		PNCP_File_Owner::restore( $tmp, $meta );
-		if ( ! @rename( $tmp, $path ) ) {
-			@unlink( $tmp );
-			return false;
-		}
-		PNCP_File_Owner::restore( $path, $meta );
-		// phpcs:enable
-		clearstatcache( true, $path );
-		return (string) @file_get_contents( $path ) === $text; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		return self::put_file( $path, $text ) && self::file_is( $path, $text );
 	}
 
 	/**
@@ -1690,12 +2506,31 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * Removes ScrapeLock's lock files from one folder (also ones written with other keys), its index.php and
-	 * .htaccess when they are exactly ScrapeLock's, and the folder when it is empty then.
+	 * Removes ScrapeLock's lock files from one folder (also ones written with other keys, and those of 3.12.10),
+	 * with the copy of the counters next to them, the index.html and .htaccess when they are exactly ScrapeLock's,
+	 * and the folders when they are empty then.
 	 *
 	 * @param string $dir Folder.
 	 */
 	private static function remove_beacon_in( $dir ) {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+		self::remove_legacy_beacon_in( $dir );
+		foreach ( self::private_dirs( $dir ) as $sub ) {
+			self::remove_private( $sub, array( self::LOCK_FILE, self::FAILS_FILE ) );
+		}
+		self::tidy_dir( $dir );
+	}
+
+	/**
+	 * 3.12.11: removes the files of 3.12.10 and older from one of the lock file's folders: lock-<hex>.php and
+	 * fails-<hex>.php (only ScrapeLock's, whatever the keys), their hidden temporary files, and the index.php (when an
+	 * index.html is there, or nothing else is).
+	 *
+	 * @param string $dir Folder.
+	 */
+	private static function remove_legacy_beacon_in( $dir ) {
 		if ( ! is_dir( $dir ) ) {
 			return;
 		}
@@ -1709,27 +2544,20 @@ final class PNCP_Seal {
 				wp_delete_file( $file );
 			}
 		}
-		// 3.4.1: the copy of the wrong-code counters kept next to the lock file goes with it.
 		foreach ( (array) glob( $dir . '/fails-*.php' ) as $file ) {
 			if ( is_string( $file ) && 0 === strpos( (string) @file_get_contents( $file, false, null, 0, 64 ), self::BEACON_HEAD . '{"rows":' ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
 				wp_delete_file( $file );
 			}
 		}
-		foreach ( array(
-			'index.php' => self::BEACON_INDEX,
-			'.htaccess' => self::BEACON_HTACCESS,
-		) as $file => $content ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
-			if ( is_file( $dir . '/' . $file ) && @file_get_contents( $dir . '/' . $file ) === $content ) {
-				wp_delete_file( $dir . '/' . $file );
-			}
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local file.
+		if ( is_file( $dir . '/index.html' ) && is_file( $dir . '/index.php' ) && self::BEACON_INDEX === @file_get_contents( $dir . '/index.php' ) ) {
+			wp_delete_file( $dir . '/index.php' );
 		}
-		@rmdir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Only succeeds when empty (nothing of someone else is removed).
 		clearstatcache();
 	}
 
 	/**
-	 * Was this file written by ScrapeLock as a lock file (whatever the keys)?
+	 * Was this file written by ScrapeLock as a lock file of 3.4.1 to 3.12.10 (whatever the keys)?
 	 *
 	 * @param string $path File.
 	 * @return bool
@@ -1740,10 +2568,11 @@ final class PNCP_Seal {
 	}
 
 	/**
-	 * Is this a file of the lock file's folder exactly as ScrapeLock writes it, which cannot run any code? Its
-	 * index.php and .htaccess, or a lock file: BEACON_HEAD and then text without "<". The file integrity check
-	 * does not note them (the lock file changes with every change of the lock); a file there with anything
-	 * else in it is checked like any other.
+	 * Is this a file of the lock file's folder exactly as ScrapeLock writes it, which cannot run any code? The file
+	 * integrity check only looks at files that can run code: there, the .htaccess, and until migrate_files() has run
+	 * the files of 3.12.10 (index.php, lock-<hex>.php and fails-<hex>.php: BEACON_HEAD and then text without "<").
+	 * The data itself (3.12.11) is JSON, which never runs. A file there with anything else in it is checked like any
+	 * other.
 	 *
 	 * @param string $path File.
 	 * @return bool
@@ -3775,7 +4604,7 @@ final class PNCP_Seal {
 			return $user;
 		}
 		PNCP_Lockdown::tamper_alert( 'admin', $user->user_login . ' (' . $where . ')' );
-		return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: it was given administrator rights after the site was locked.', 'scrapelock' ) );
+		return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: it was given administrator rights after the site was locked.', 'scrapelock' ) . ' ' . self::locked_signin_help() );
 	}
 
 	/**
@@ -3800,12 +4629,22 @@ final class PNCP_Seal {
 			// 3.4: the password hash was written in the database (WordPress itself refuses to change it while
 			// locked, and a change through WordPress during an unlock is noted in the snapshot).
 			PNCP_Lockdown::tamper_alert( 'login', $user->user_login );
-			return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: its password was changed after the site was locked.', 'scrapelock' ) );
+			return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: its password was changed after the site was locked.', 'scrapelock' ) . ' ' . self::locked_signin_help() );
 		}
 		if ( null === $snap || in_array( (int) $user->ID, $snap['admins'], true ) ) {
 			return $user; // Without a valid snapshot there is nothing to compare with (reported by verify_options()).
 		}
 		PNCP_Lockdown::tamper_alert( 'admin', $user->user_login );
-		return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: it was given administrator rights after the site was locked.', 'scrapelock' ) );
+		return new WP_Error( 'pncp_locked', __( 'This account cannot sign in while the site is locked: it was given administrator rights after the site was locked.', 'scrapelock' ) . ' ' . self::locked_signin_help() );
+	}
+
+	/**
+	 * 3.13.0: what the owner can do when an account is refused at sign-in while locked (for example after setting a
+	 * new password with the host's tools): the way in from the server.
+	 *
+	 * @return string
+	 */
+	public static function locked_signin_help() {
+		return __( 'If you made this change yourself (for example with your host\'s tools), add define( \'SCRAPELOCK_UNLOCK\', true ); to wp-config.php (over SSH: wp config set SCRAPELOCK_UNLOCK true --raw --type=constant), sign in, remove the line again, then unlock on the Lockdown page with your authenticator app or a recovery code: you stay signed in.', 'scrapelock' );
 	}
 }

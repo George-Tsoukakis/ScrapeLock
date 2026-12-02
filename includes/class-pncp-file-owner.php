@@ -123,7 +123,9 @@ final class PNCP_File_Owner {
 	 */
 	public static function put( $path, $contents, $mode = null ) {
 		$meta = self::capture( $path );
-		$tmp  = dirname( $path ) . '/.' . basename( $path ) . '.' . substr( md5( uniqid( (string) mt_rand(), true ) ), 0, 10 ) . '.tmp'; // phpcs:ignore WordPress.WP.AlternativeRand.rand_mt_rand
+		// 3.12.11: next to it under its own name, not a hidden one (a random dot file looks like malware to scanners); it
+		// ends in .tmp, never .php. (.htaccess stays a .ht name, which Apache never serves.)
+		$tmp  = $path . '.' . self::random_name() . '.tmp';
 		if ( strlen( $contents ) !== @file_put_contents( $tmp, $contents ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
 			@unlink( $tmp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.unlink_unlink
 			return false;
@@ -165,5 +167,20 @@ final class PNCP_File_Owner {
 		}
 		self::restore( $dir, null );
 		return true;
+	}
+
+	/**
+	 * 3.12.13: ten random hex characters for a temp file name, from random_bytes() (PHP's own: this class uses
+	 * no WordPress function).
+	 *
+	 * @return string
+	 */
+	private static function random_name() {
+		try {
+			return bin2hex( random_bytes( 5 ) );
+		} catch ( Exception $e ) {
+			// No source of randomness (practically never): unique enough for a file that lives a moment.
+			return substr( md5( uniqid( '', true ) ), 0, 10 );
+		}
 	}
 }

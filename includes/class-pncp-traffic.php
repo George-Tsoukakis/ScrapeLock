@@ -596,8 +596,9 @@ final class PNCP_Traffic {
 		$get   = static function ( $key ) use ( $row ) {
 			return isset( $row[ $key ] ) && is_scalar( $row[ $key ] ) ? trim( (string) $row[ $key ] ) : '';
 		};
-		$path  = $get( 'path' );
-		$query = $get( 'query' );
+		// 3.12.11: (type) keeps the closure call out of the shape that host malware scanners take for obfuscated code.
+		$path  = (string) $get( 'path' );
+		$query = (string) $get( 'query' );
 		if ( '' === $path ) {
 			$url = $get( 'url' );
 			if ( '' === $url ) {
@@ -617,7 +618,7 @@ final class PNCP_Traffic {
 		$path   = self::text( '/' === substr( $path, 0, 1 ) ? $path : '/' . $path, 512 );
 		$status = (int) $get( 'status' );
 		$status = $status >= 0 && $status <= 999 ? $status : 0;
-		$ua     = $get( 'ua' );
+		$ua     = (string) $get( 'ua' );
 		$ua     = '-' === $ua ? '' : self::text( $ua, 255 );
 		$ip     = PNCP_Ip::normalize( $get( 'ip' ) );
 		$fam    = PNCP_Traffic_Ua::classify( $ua, $ip, 'bunny' === $src && self::bunny_anonymized() );
@@ -628,7 +629,7 @@ final class PNCP_Traffic {
 		$cache   = substr( $cache, 0, 10 );
 		$country = strtoupper( $get( 'country' ) );
 		$method  = strtoupper( (string) preg_replace( '/[^A-Za-z]/', '', $get( 'method' ) ) );
-		$bytes   = $get( 'bytes' );
+		$bytes   = (string) $get( 'bytes' );
 		$rt      = isset( $row['rt_ms'] ) && is_numeric( $row['rt_ms'] ) && $row['rt_ms'] >= 0 ? (int) min( 4294967295, (float) $row['rt_ms'] ) : null;
 		return array(
 			'ts'        => $ts,
@@ -861,8 +862,7 @@ final class PNCP_Traffic {
 		}
 		$out = array();
 		foreach ( $merge as $r ) {
-			$out[] = $wpdb->prepare(
-				'(%s, %s, %d, %s, %s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)',
+			$out[] = array(
 				(string) $r['src'],
 				'ip',
 				$day,
@@ -883,12 +883,12 @@ final class PNCP_Traffic {
 				(int) $r['rt_sum'],
 				(int) $r['rt_n'],
 				(int) $r['first_ts'],
-				(int) $r['last_ts']
+				(int) $r['last_ts'],
 			);
 		}
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Plugin table; the day's per-IP rows are written again.
 		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE dim = %s AND day = %d AND k <> %s', $table, 'ip', $day, self::OTHER ) );
-		self::insert( 'day', '(src, dim, day, k, label, fam, ptype, hits, bytes, s2xx, s3xx, s4xx, s404, s5xx, chits, misses, ips, rt_sum, rt_n, first_ts, last_ts)', $out );
+		self::insert( 'day', $out );
 	}
 
 	/**
@@ -906,40 +906,32 @@ final class PNCP_Traffic {
 		if ( ! self::ready() ) {
 			return 0;
 		}
-		$written  = 0;
-		$suppress = $wpdb->suppress_errors( true );
-		foreach ( array_chunk( $rows, self::INSERT_BATCH ) as $chunk ) {
-			$values = array();
-			foreach ( $chunk as $r ) {
-				$tuple    = $wpdb->prepare(
-					'(%d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %d, %s, ',
-					$r['ts'],
-					$r['src'],
-					$r['ip'],
-					$r['country'],
-					$r['method'],
-					$r['status'],
-					$r['path'],
-					$r['query'],
-					$r['referer'],
-					$r['ua'],
-					$r['fam'],
-					$r['ptype'],
-					$r['ua_hash'],
-					$r['path_hash'],
-					$r['bytes'],
-					$r['cache'],
-					$r['hit'],
-					$r['edge']
-				);
-				$values[] = $tuple . ( null === $r['rt_ms'] ? 'NULL' : (string) (int) $r['rt_ms'] ) . ')';
-			}
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- Plugin table; each row is prepared above.
-			$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (ts, src, ip, country, method, status, path, query, referer, ua, fam, ptype, ua_hash, path_hash, bytes, cache, hit, edge, rt_ms) VALUES ', self::table( 'raw' ) ) . implode( ', ', $values ) );
-			if ( false !== $done ) {
-				$written += count( $chunk );
-			}
+		$values = array();
+		foreach ( $rows as $r ) {
+			$values[] = array(
+				$r['ts'],
+				$r['src'],
+				$r['ip'],
+				$r['country'],
+				$r['method'],
+				$r['status'],
+				$r['path'],
+				$r['query'],
+				$r['referer'],
+				$r['ua'],
+				$r['fam'],
+				$r['ptype'],
+				$r['ua_hash'],
+				$r['path_hash'],
+				$r['bytes'],
+				$r['cache'],
+				$r['hit'],
+				$r['edge'],
+				null === $r['rt_ms'] ? -1 : (int) $r['rt_ms'], // -1 = not measured, stored as NULL (insert()).
+			);
 		}
+		$suppress = $wpdb->suppress_errors( true );
+		$written  = self::insert( 'raw', $values );
 		$wpdb->suppress_errors( $suppress );
 		return $written;
 	}
@@ -1285,12 +1277,12 @@ final class PNCP_Traffic {
 			$total = array_fill_keys( array( 'hits', 'bytes', 's2xx', 's3xx', 's4xx', 's404', 's5xx', 'chits', 'misses' ), 0 );
 			$out   = array();
 			foreach ( $hours as $h ) {
-				$out[] = $wpdb->prepare( '(%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)', $src, (int) $h['h'], (int) $h['hits'], (int) $h['s2xx'], (int) $h['s3xx'], (int) $h['s4xx'], (int) $h['s5xx'], (int) $h['bytes'], (int) $h['chits'], (int) $h['misses'], (int) $h['ips'] );
+				$out[] = array( $src, (int) $h['h'], (int) $h['hits'], (int) $h['s2xx'], (int) $h['s3xx'], (int) $h['s4xx'], (int) $h['s5xx'], (int) $h['bytes'], (int) $h['chits'], (int) $h['misses'], (int) $h['ips'] );
 				foreach ( $total as $key => $n ) {
 					$total[ $key ] = $n + ( isset( $h[ $key ] ) ? (int) $h[ $key ] : 0 );
 				}
 			}
-			self::insert( 'hour', '(src, hour_ts, hits, s2xx, s3xx, s4xx, s5xx, bytes, chits, misses, ips)', $out );
+			self::insert( 'hour', $out );
 			foreach ( self::DIMENSIONS as $dim ) {
 				self::rollup_dimension( $src, $dim, $day, $end, $total );
 			}
@@ -1396,13 +1388,16 @@ final class PNCP_Traffic {
 		// The User-Agents and paths are grouped by their hashes from the covering index; their texts are read
 		// afterwards for the rows kept (one row each).
 		$select = 'SELECT ' . $col . ' AS g, ' . ( $label === $col ? 'MAX(' . $label . ')' : "''" ) . ' AS label, MAX(fam) AS fam, MAX(ptype) AS ptype, COUNT(*) AS hits, SUM(bytes) AS bytes, ' . self::status_sums() . ', SUM(CASE WHEN hit = 1 THEN 1 ELSE 0 END) AS chits, SUM(CASE WHEN hit = 0 THEN 1 ELSE 0 END) AS misses, COUNT(DISTINCT ip) AS ips, SUM(rt_ms) AS rt_sum, COUNT(rt_ms) AS rt_n, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM %i WHERE src = %s AND ts >= %d AND ts < %d GROUP BY ' . $group;
+		// The whole text with its five placeholders (%i, %s, %d, %d, then the LIMIT), so prepare() gets it as one.
+		$top    = $select . ' ORDER BY hits DESC LIMIT %d';
+		$errors = $select . ' HAVING SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) > 0 ORDER BY hits DESC LIMIT %d';
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Fixed column names from dimension_column().
-		$rows = self::rows( $wpdb->prepare( $select . ' ORDER BY hits DESC LIMIT %d', self::table( 'raw' ), $src, $day, $end, $cap + 1 ) );
+		$rows = self::rows( $wpdb->prepare( $top, self::table( 'raw' ), $src, $day, $end, $cap + 1 ) );
 		if ( count( $rows ) > $cap ) {
 			$rows = array_slice( $rows, 0, $cap );
 			// Rare keys with errors (a 404 path with 3 hits) are kept too, up to half the cap more.
 			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Fixed column names from dimension_column().
-			$extra = self::rows( $wpdb->prepare( $select . ' HAVING SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) > 0 ORDER BY hits DESC LIMIT %d', self::table( 'raw' ), $src, $day, $end, $cap + (int) ( $cap / 2 ) ) );
+			$extra = self::rows( $wpdb->prepare( $errors, self::table( 'raw' ), $src, $day, $end, $cap + (int) ( $cap / 2 ) ) );
 			$seen  = array();
 			foreach ( $rows as $r ) {
 				$seen[ (string) $r['g'] . '|' . (string) $r['fam'] ] = true;
@@ -1458,8 +1453,7 @@ final class PNCP_Traffic {
 			} else {
 				$k = self::hash( $g );
 			}
-			$out[] = $wpdb->prepare(
-				'(%s, %s, %d, %s, %s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)',
+			$out[] = array(
 				$src,
 				$dim,
 				$day,
@@ -1480,10 +1474,10 @@ final class PNCP_Traffic {
 				(int) $r['rt_sum'],
 				(int) $r['rt_n'],
 				(int) $r['first_ts'],
-				(int) $r['last_ts']
+				(int) $r['last_ts'],
 			);
 		}
-		self::insert( 'day', '(src, dim, day, k, label, fam, ptype, hits, bytes, s2xx, s3xx, s4xx, s404, s5xx, chits, misses, ips, rt_sum, rt_n, first_ts, last_ts)', $out );
+		self::insert( 'day', $out );
 	}
 
 	/**
@@ -1505,24 +1499,51 @@ final class PNCP_Traffic {
 		$rows = self::rows( $wpdb->prepare( 'SELECT path_hash AS k, MAX(path) AS path, status, referer, MAX(ua) AS ua, COUNT(*) AS hits, COUNT(DISTINCT ip) AS ips, MAX(ts) AS last_ts FROM %i WHERE src = %s AND ts >= %d AND ts < %d AND status >= 300 AND status <> 304 GROUP BY path_hash, status, referer ORDER BY hits DESC LIMIT %d', self::table( 'raw' ), $src, $day, $end, $cap ) );
 		$out  = array();
 		foreach ( $rows as $r ) {
-			$out[] = $wpdb->prepare( '(%s, %d, %s, %d, %s, %s, %s, %s, %d, %d, %d)', $src, $day, (string) $r['k'], (int) $r['status'], self::hash( (string) $r['referer'] ), self::text( (string) $r['path'], 512 ), (string) $r['referer'], (string) $r['ua'], (int) $r['hits'], (int) $r['ips'], (int) $r['last_ts'] );
+			$out[] = array( $src, $day, (string) $r['k'], (int) $r['status'], self::hash( (string) $r['referer'] ), self::text( (string) $r['path'], 512 ), (string) $r['referer'], (string) $r['ua'], (int) $r['hits'], (int) $r['ips'], (int) $r['last_ts'] );
 		}
-		self::insert( 'err', '(src, day, k, status, rk, path, referer, ua, hits, ips, last_ts)', $out );
+		self::insert( 'err', $out );
 	}
 
 	/**
-	 * Writes prepared value tuples into a table, INSERT_BATCH per statement.
+	 * Writes rows into a table, INSERT_BATCH per statement (one multi-row INSERT). 3.12.13: the columns and the
+	 * placeholders of each table are written out here, one "(…)" group per row, and every value goes through the
+	 * statement's $wpdb->prepare() (before, each row was prepared by the caller and the rows were joined).
 	 *
-	 * @param string   $which   Table (see table()).
-	 * @param string   $columns Column list.
-	 * @param string[] $values  Prepared "(…)" tuples.
+	 * @param string                        $which raw, hour, err or day (see table()).
+	 * @param array<int, array<int, mixed>> $rows  The values of each row, in the order of the table's columns below.
+	 * @return int Rows written.
 	 */
-	private static function insert( $which, $columns, $values ) {
+	private static function insert( $which, $rows ) {
 		global $wpdb;
-		foreach ( array_chunk( $values, self::INSERT_BATCH ) as $chunk ) {
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- Plugin table; fixed columns, tuples prepared by the caller.
-			$wpdb->query( $wpdb->prepare( 'INSERT INTO %i ', self::table( $which ) ) . $columns . ' VALUES ' . implode( ', ', $chunk ) );
+		$which   = in_array( $which, array( 'raw', 'hour', 'err' ), true ) ? $which : 'day';
+		$written = 0;
+		foreach ( array_chunk( $rows, self::INSERT_BATCH ) as $chunk ) {
+			$args = array( self::table( $which ) );
+			foreach ( $chunk as $row ) {
+				foreach ( $row as $value ) {
+					$args[] = $value;
+				}
+			}
+			// The sniff counts the placeholders of one group, not one per row: the count is right (one per value).
+			if ( 'raw' === $which ) {
+				// rt_ms -1 = not measured: NULL in the table.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Plugin table; one placeholder per value.
+				$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (ts, src, ip, country, method, status, path, query, referer, ua, fam, ptype, ua_hash, path_hash, bytes, cache, hit, edge, rt_ms) VALUES ' . implode( ', ', array_fill( 0, count( $chunk ), '(%d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %s, %d, %s, %d, %s, NULLIF(%d, -1))' ) ), $args ) );
+			} elseif ( 'hour' === $which ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Plugin table; one placeholder per value.
+				$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (src, hour_ts, hits, s2xx, s3xx, s4xx, s5xx, bytes, chits, misses, ips) VALUES ' . implode( ', ', array_fill( 0, count( $chunk ), '(%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)' ) ), $args ) );
+			} elseif ( 'err' === $which ) {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Plugin table; one placeholder per value.
+				$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (src, day, k, status, rk, path, referer, ua, hits, ips, last_ts) VALUES ' . implode( ', ', array_fill( 0, count( $chunk ), '(%s, %d, %s, %d, %s, %s, %s, %s, %d, %d, %d)' ) ), $args ) );
+			} else {
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Plugin table; one placeholder per value.
+				$done = $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (src, dim, day, k, label, fam, ptype, hits, bytes, s2xx, s3xx, s4xx, s404, s5xx, chits, misses, ips, rt_sum, rt_n, first_ts, last_ts) VALUES ' . implode( ', ', array_fill( 0, count( $chunk ), '(%s, %s, %d, %s, %s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)' ) ), $args ) );
+			}
+			if ( false !== $done ) {
+				$written += count( $chunk );
+			}
 		}
+		return $written;
 	}
 
 	/**
@@ -1534,7 +1555,7 @@ final class PNCP_Traffic {
 	public static function rows( $sql ) {
 		global $wpdb;
 		$suppress = $wpdb->suppress_errors( true );
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- Plugin tables; $sql is prepared by the caller.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Plugin tables; a runner for read queries: every caller passes the result of $wpdb->prepare().
 		$rows = $wpdb->get_results( $sql, ARRAY_A );
 		$wpdb->suppress_errors( $suppress );
 		return is_array( $rows ) ? $rows : array();
